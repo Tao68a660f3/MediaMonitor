@@ -92,13 +92,14 @@ namespace MediaMonitor
             _tester?.Dispose();
 
             // 超时阈值：优先用调用方显式设置的值(>0)，否则用注入的配置（缺省 告警3s / 超时10s）
+            // 合法范围统一走 ConfigLimits（告警值还要再被"停止超时"夹一次）
             var cfg = _cfg;
-            int timeoutMs = this.ReplyTimeoutMs > 0
-                ? Math.Clamp(this.ReplyTimeoutMs, 1000, 120000)
-                : Math.Clamp(cfg?.LatencyTimeoutMs ?? 10000, 1000, 120000);
-            int warnMs = this.ReplyWarnMs > 0
-                ? Math.Clamp(this.ReplyWarnMs, 500, timeoutMs)
-                : Math.Clamp(cfg?.LatencyWarnMs ?? 3000, 500, timeoutMs);
+            int timeoutMs = ConfigLimits.LatencyTimeoutMs.Clamp(
+                this.ReplyTimeoutMs > 0 ? this.ReplyTimeoutMs : (cfg?.LatencyTimeoutMs ?? 10000));
+            int warnMs = Math.Min(
+                ConfigLimits.LatencyWarnMs.Clamp(
+                    this.ReplyWarnMs > 0 ? this.ReplyWarnMs : (cfg?.LatencyWarnMs ?? 3000)),
+                timeoutMs);
 
             // 0x1F Ping 的目标设备 ID：config.json 的静态项，缺省 0x01
             byte targetId = cfg?.TargetDeviceId ?? PackageConfig.DefaultTargetDeviceId;

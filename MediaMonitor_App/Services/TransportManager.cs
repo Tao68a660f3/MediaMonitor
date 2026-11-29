@@ -156,12 +156,12 @@ namespace MediaMonitor.Services
             }
         }
 
-        // 从注入的配置读取每包间隔，Clamp 0~200ms（0 表示不节流）
+        // 从注入的配置读取每包间隔（范围统一走 ConfigLimits，0 表示不节流）
         private int GetSendInterval()
         {
             try
             {
-                return Math.Clamp(_cfg?.SendIntervalMs ?? 10, 0, 200);
+                return ConfigLimits.SendFrameIntervalMs.Clamp(_cfg?.SendIntervalMs ?? 10);
             }
             catch
             {

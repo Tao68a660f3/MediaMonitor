@@ -323,20 +323,48 @@ UI/ProtocolStackView.cs  ← 主窗口只认这个接口（当前模式 → 一�
 * `Services/ConfigService.cs` 泛型化为 `ConfigService<T>`，`ConfigService`（非泛型）作为 `ConfigService<PackageConfig>` 的子类保留 —— **Legacy 侧用法与默认值完全不变**；
 * 新模式用 `ConfigService<NewProtocolConfig>("config.new.json")`，公共项（歌词目录、`WindowBounds`）**各自留一份**；
 * 读写规则只有一条：**从"当前模式的配置文件"读，写回同一个文件**（实测：New 模式下跑一整天，`config.json` 一个字节都没动）；
+* **数值项的合法范围只有一份**：`Core/ConfigLimits.cs`（`IntRange`）。界面输入（`LostFocus` 安检）、落盘、运行期（协议层 / 传输层真正使用前）三处都调它钳位 —— 改范围只改这一处。漏掉"运行期"那一处就会出现"界面填得进去、config 也存下来了，但发出去的包还是旧值"；
+* **同步偏移 `SyncCurrentOffsetMs` 允许负数**：正 = 提前发出，负 = 延后，范围 ±3000。输入框对 `TxtOffset` / `TxtSyncOffset` / `TxtNewSyncOffset` 放行负号（只能落在第 0 位，避免 `12-3` 这种残废输入）；
 * **协议模式本身不落盘**（`App.Mode`，启动默认 New）——它是一选择，不是配置。
 
 ### 9.3 切模式 = 断开 → 换配置 → 重连
 
 `ProtoMode_Changed` 的顺序是：断开当前栈 → 改 `App.Mode` → 对新栈 `ApplyConfig()` → 刷新面板显隐/专有按钮 → 若原本连着则用新模式重连。连接期间模式单选被禁用，避免"跑着换协议"。
 
-### 9.4 两个必须知道的反直觉点（都踩过）
+### 9.4 三个必须知道的反直觉点（都踩过）
 
 1. **会话状态是事件驱动的，不是轮询出来的**
    `SessionManager.OnFrame()` 在收到 HELLO / HELLO_ACK / SESSION_START / SESSION_END / ERROR 时才改状态并通知；`Tick()`（10ms）只负责**时间条件**（HELLO 重发、ACK 超时重传、握手判死）。
    最初 `Tick()` 末尾无条件 `RaiseStateChanged()`，上层把"心跳跑了一拍"误当成"刚进入 Active"，每秒重发上百帧 MEDIA/时间轴 —— 对端实测收到 ~50 帧/秒，把 500ms 节拍和接收方状态机一起冲垮。现在 `Tick()` 只在状态**真的变了**时才通知，且 `NewProtocolStack` 只对**状态跃迁**动作（双保险）。
 
-2. **发包节奏要有硬护栏**
-   `TimelinePump.MinGapMs = clamp(intervalMs/4, 50, 250)`：**任何**路径（包括"切歌/Seek/播放态变化"的即时帧）都不得击穿这个下限。数据源（SMTC / 播放器）可能抖动，护栏保证对端永远看不到"每 20ms 一帧"。诊断用分因计数：`StatSentDue` / `StatSentPlayingChange` / `StatSentSeek`（正常长连应以 `Due` 为主）。
+2. **时间轴调度：判"跳变"的窗口是"上一拍"，不是"上一帧发出的时候"**
+   时间轴线程每 10ms 醒一次，但真正决定发不发的是三个条件：播放态变了、位置"跳"了、或者到点了（`due`）。
+   其中"跳"用 1500ms 作阈值 —— **这个数字只有在"相邻两拍之间"衡量才成立**：正常播放每 10ms 只走 10ms，
+   4 倍速也才 40ms，能一次跳 1.5 秒的只可能是拖进度条 / 切歌 / 播放器重置。所以位置基线必须每拍推进一次
+   （`_lastSamplePosMs`），它和 Legacy `PackageMaster._lastSeenPositionMs` 是同一个东西。
+
+   > **踩过的坑**：早先拿这 1500ms 去比"距上一帧**发出**时的位置差"，而基线只在发帧时更新，
+   > 于是窗口悄悄变成了 `intervalMs`。后果是**间隔一超过 1.5s 就每拍都判"跳了"**：
+   > 配 3000ms → 实际每 1510ms 发一帧（配置失效、帧数翻倍），而且每帧都被记成 `Seek`、`Due` 恒为 0。
+   > 现在判据窗口恒为 ~10ms，**配多大间隔就按多大间隔发**。
+
+   **护栏只延后、不丢弃。** `MinGapMs = min(intervalMs, clamp(intervalMs/4, 20, 250))` 限制"最快多久一帧"，
+   防止数据源抖动把 500ms 节拍打成 20ms 一帧。但被它拦下的即时帧不再丢掉，而是记在 `_forceNext` / `_seekPending`
+   里，下一拍间隔一过就补发 —— 否则"切歌 / 暂停"这种即时帧可能被吞掉整个周期，硬件会继续拿上一首的总时长推进度条。
+   这不会把抖动放大：播放态是跟"最后发出去的值"比，翻回去就不再成立；跳变用"相邻两拍"比，位置回到原处也不会留下欠账。
+
+   外面套的 `min(intervalMs, …)` 是为了别让护栏比节拍还严（间隔配 20ms 时，50ms 的护栏会把每一拍都拦掉，只剩空转）。
+
+   **偏移只加在"播放中且位置 > 0"的帧上。** 0ms 是硬件端的起点锚点，不能变成 `0 + 偏移`；暂停时透传真实进度，
+   否则硬件位置会被钉在偏移量上、恢复播放时看到一次回跳。范围 ±3000（正 = 提前 / 负 = 延后），与 Legacy 一致。
+
+   排障看这几个计数：`StatSentDue`（定时帧）/ `StatSentPlayingChange` / `StatSentSeek` / `StatImmediateTx`（事件补发）/
+   `StatDeferredImmediate`（被护栏延后的次数）。**正常长连应以 `Due` 为主**；如果 `Seek` 占绝大多数，先查数据源是不是在抖。
+
+3. **切歌时先发 MEDIA、再发 TIMELINE**
+   调度器按优先级取帧（`Timeline = 2` 排在 `Media = 3` 前面），同一瞬间入队会把时间轴挤到元数据前面，
+   对端就会拿着旧标题 / 旧歌词去渲染新曲目的进度。所以 `OnMediaUpdated` 先让 MEDIA 入队，再对时间轴
+   `HoldFor(SendIntervalMs)` 等一个发送槽才补帧 —— 就是 Legacy 注释里"避免 0x11 抢在 0x10 前面"的同一件事。
 
 ### 9.5 V1.2 资源缓存协商（条件 REQUEST + `NOT_MODIFIED`）
 
@@ -468,7 +496,7 @@ TCP 端到端：`REQUEST=4 传输=4 ABORT=0`（两首曲目 × 歌词+封面）�
 
 | 工程 | 命令 | 覆盖 |
 | :--- | :--- | :--- |
-| C# 编解码 + 配置容错 | `dotnet run -c Debug`（`Tests/NewProtocolSelfTest`） | R1–R9 向量/粘包/重同步/RGB565 + **R10 同步偏移** + **R11 配置逐项容错** + **R12 ACK 位驱动** + **R13 无封面空资源** + **R14 连接有界重试 / 可取消 / 不开第二条连接** + **R15 版本号单一来源（`AppInfo`，含"元数据坏了也不拖垮启动"）** + **R16 歌词资源空行照发（含空行的 LRC：帧数 / idx / start-end / 翻译 / 每帧 XOR 自检）** + **R17 歌词元数据匹配（标题优先回退 / 专辑目录 / 桶计数与几何重复奖励 / 格式插件）** + **R18 封面状态机（换曲同步失效 / 同字节封面仍通知 / 过期读取丢弃）** + **R19 条件资源请求（KNOWN_SHA64 → NOT_MODIFIED，含空资源与 BEGIN SHA64）** + **R20 媒体事件排序闸门（空事件/旧会话不误杀有效读取、清场水位、切会话失效）**（共 189 项） |
+| C# 编解码 + 配置容错 | `dotnet run -c Debug`（`Tests/NewProtocolSelfTest`） | R1–R9 向量/粘包/重同步/RGB565 + **R10 同步偏移** + **R11 配置逐项容错** + **R12 ACK 位驱动** + **R13 无封面空资源** + **R14 连接有界重试 / 可取消 / 不开第二条连接** + **R15 版本号单一来源（`AppInfo`，含"元数据坏了也不拖垮启动"）** + **R16 歌词资源空行照发（含空行的 LRC：帧数 / idx / start-end / 翻译 / 每帧 XOR 自检）** + **R17 歌词元数据匹配（标题优先回退 / 专辑目录 / 桶计数与几何重复奖励 / 格式插件）** + **R18 封面状态机（换曲同步失效 / 同字节封面仍通知 / 过期读取丢弃）** + **R19 条件资源请求（KNOWN_SHA64 → NOT_MODIFIED，含空资源与 BEGIN SHA64）** + **R20 媒体事件排序闸门（空事件/旧会话不误杀有效读取、清场水位、切会话失效）** + **R21 时间轴发包调度（伪时钟：间隔 / Seek 判据窗口 / 护栏只延后不丢弃 / 异常隔离 / MEDIA 先于 TIMELINE）**（共 209 项） |
 | C 参考实现 | `ref_c/tests/build_msvc.bat` | C 自检 **150 项**（含资源接收 R8、时间轴投递 R9/R10、延迟发起端 R10b、**ACK 位驱动 R7b**、**V1.2 条件 REQUEST/NOT_MODIFIED R11**）；`build_dll.bat` 的 `np_dll_selftest` 另含**按资源类型分槽的 SHA64 + 原始数据缓存**检查 |
 | 端到端（TCP） | `NewProtocolSelfTest.exe --tcp 127.0.0.1:9100` + `mock_esp32_new.py` | P3/P4/P5 验收（实时数据 + 资源 + 回控 + 延迟）一次跑完 |
 | 端到端（COM） | `NewProtocolSelfTest.exe --com COM22 115200` + `mock_esp32_new.py --transport com --com COM23` | 同上（走真串口对，如 com0com 的 COM22↔COM23） |

@@ -709,6 +709,13 @@ namespace MediaMonitor.Protocol.New.Service
             // 旧资源由“新的 REQUEST”在 ResourceSender.HandleRequest 里 Abort（§9.7 N-13）。
             LoadLyricsForCurrent();
             PublishMediaNow();
+
+            // TIMELINE 的调度优先级（2）高于 MEDIA（3）：同一瞬间入队会被调度器重排成
+            // "时间轴先到、元数据后到"，对端就会用旧标题/旧歌词渲染新曲目的进度。
+            // 先让 MEDIA 占掉一个调度槽（HoldFor），时间轴到点后由 TimelinePump 自己补帧；
+            // 对应 Legacy 里"避免 0x11 抢在 0x10 前面"的那套处理。
+            // SendIntervalMs 可配 0（不节流），此时用 20ms 兜底 —— 肉眼无感，但足以让 MEDIA 先出队。
+            _timeline?.HoldFor(Math.Max(_cfg.SendIntervalMs, 20));
             _timeline?.PublishNow();
         }
 
@@ -722,15 +729,27 @@ namespace MediaMonitor.Protocol.New.Service
             _resources?.AbortCurrent("无会话");
             _lyrics.LoadAndParse("", "", "");
             _media?.PublishEmpty();                         // §6：空元数据 → 硬件清屏复位
-            _timeline?.PublishNow();
+
+            // 注意：**不补发时间轴帧**。SmtcService.ClearMedia 只清标题，不清时间轴缓存，
+            // 此时补发会带出上一条的"残留进度"；而且与既有约定一致（清场只发空元数据，
+            // 硬件保留最后一帧画面）。Legacy 同样是"会话消失不下发任何清场/停止包"。
         }
 
         private void OnPlaybackChanged(GlobalSystemMediaTransportControlsSessionPlaybackStatus st)
         {
-            if (_wantConnect)
+            if (!_wantConnect)
             {
-                _timeline?.PublishNow();                    // 播放/暂停/跳转立刻补一帧，不等节拍
+                return;
             }
+
+            // 与 Legacy PackageMaster 一致：媒体属性/歌词正在更新（含新会话首个播放状态）时
+            // 先不发，否则新曲目的时间轴会抢在 MEDIA（元数据）前面到对端。
+            if (_smtc.MediaUpdatePending)
+            {
+                return;
+            }
+
+            _timeline?.PublishNow();                        // 播放/暂停/跳转立刻补一帧，不等节拍
         }
 
         private void OnThumbnailUpdated(byte[]? raw)

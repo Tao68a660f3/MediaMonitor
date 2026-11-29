@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using MediaMonitor.Core;
 using MediaMonitor.Protocol.New.Transport;
 
 namespace MediaMonitor.Protocol.New.Service
@@ -45,7 +46,7 @@ namespace MediaMonitor.Protocol.New.Service
         public NewSendScheduler(INewTransport transport, int frameIntervalMs = 10)
         {
             _transport = transport ?? throw new ArgumentNullException(nameof(transport));
-            _frameIntervalMs = Math.Clamp(frameIntervalMs, 0, 200);
+            _frameIntervalMs = ConfigLimits.SendFrameIntervalMs.Clamp(frameIntervalMs);
 
             for (int i = 0; i < PriorityCount; i++)
             {

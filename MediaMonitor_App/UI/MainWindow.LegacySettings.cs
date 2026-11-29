@@ -185,11 +185,17 @@ namespace MediaMonitor
         // 1. 纯数字输入限制 (防止输入字母)
         private void OnlyNumber_PreviewTextInput(object sender, System.Windows.Input.TextCompositionEventArgs e)
         {
-            // 允许数字；只有“歌词偏移”允许一个负号
+            // 允许数字；以下框还允许**一个**负号（且只能落在第 0 位）：
+            //   TxtOffset        —— 歌词偏移（正=提前 / 负=延后）
+            //   TxtSyncOffset    —— Legacy 同步偏移（正=提前发出 / 负=延后）
+            //   TxtNewSyncOffset —— 新协议同步偏移（同上）
+            // 没有这三个白名单，界面上就只能填正数（"-" 会被 PreviewTextInput 直接吃掉）。
             var textBox = sender as TextBox;
-            bool isOffset = textBox is { } tb && string.Equals(tb.Name, "TxtOffset", StringComparison.Ordinal);
-
-            if (isOffset && (e.Text == "-") && (textBox!.Text.IndexOf('-') < 0))
+            if ((textBox != null)
+                && (e.Text == "-")
+                && (textBox.Name is "TxtOffset" or "TxtSyncOffset" or "TxtNewSyncOffset")
+                && (textBox.Text.IndexOf('-') < 0)
+                && (textBox.SelectionStart == 0))
             {
                 e.Handled = false;
                 return;
@@ -219,25 +225,26 @@ namespace MediaMonitor
 
             if (int.TryParse(tb.Text, out int val))
             {
+                // 合法范围统一在 ConfigLimits 里维护（界面/落盘/运行期共用一份）
                 switch (tb.Name)
                 {
                     case "TxtLineLimit":
-                        tb.Text = Math.Clamp(val, 1, 20).ToString();
+                        tb.Text = ConfigLimits.LineLimit.Clamp(val).ToString();
                         break;
                     case "TxtOffset":
-                        tb.Text = Math.Clamp(val, -10000, 10000).ToString();
+                        tb.Text = ConfigLimits.LyricOffsetMs.Clamp(val).ToString();
                         break;
                     case "TxtUpdateRate":
-                        tb.Text = Math.Clamp(val, 20, 1000).ToString();
+                        tb.Text = ConfigLimits.FrameIntervalMs.Clamp(val).ToString();
                         break;
                     case "TxtSyncInterval":
-                        tb.Text = Math.Clamp(val, 100, 30000).ToString();
+                        tb.Text = ConfigLimits.LegacySyncIntervalMs.Clamp(val).ToString();
                         break;
                     case "TxtSyncOffset":
-                        tb.Text = Math.Clamp(val, -1000, 1000).ToString();
+                        tb.Text = ConfigLimits.SyncOffsetMs.Clamp(val).ToString();   // 正负都合法（±3000）
                         break;
                     case "TxtRemotePort":
-                        tb.Text = Math.Clamp(val, 1, 65535).ToString();
+                        tb.Text = ConfigLimits.Port.Clamp(val).ToString();
                         break;
                 }
             }
@@ -326,14 +333,14 @@ namespace MediaMonitor
             if (ComboPorts.SelectedItem is string portName)
                 cfg.SerialPortName = portName;
 
-            // 波特率是可编辑 ComboBox：手输值也算数
+            // 波特率是可编辑 ComboBox：手输值也算数（范围统一走 ConfigLimits）
             if (int.TryParse(ComboBaud.Text, out int baud))
-                cfg.BaudRate = baud;
+                cfg.BaudRate = ConfigLimits.BaudRate.Clamp(baud);
 
             // UDP 配置
             cfg.RemoteIp = TxtRemoteIp.Text;
             if (int.TryParse(TxtRemotePort.Text, out int port))
-                cfg.RemotePort = port;
+                cfg.RemotePort = ConfigLimits.Port.Clamp(port);
 
             // 编码：同步 EncodingName 即可自动触发内部 Encoding 转换
             if (ComboEncoding.SelectedItem is ComboBoxItem encItem)
@@ -349,17 +356,17 @@ namespace MediaMonitor
             cfg.IsIncremental = ChkIncremental.IsChecked ?? true;
             cfg.TransOccupies = ChkTransOccupies.IsChecked ?? true;
 
-            // --- C. 数值参数 ---
+            // --- C. 数值参数（范围统一走 ConfigLimits：界面 / 落盘 / 运行期同一份） ---
             if (int.TryParse(TxtLineLimit.Text, out int ll))
-                cfg.LineLimit = ll;
+                cfg.LineLimit = ConfigLimits.LineLimit.Clamp(ll);
             if (int.TryParse(TxtOffset.Text, out int off))
-                cfg.Offset = off;
+                cfg.Offset = ConfigLimits.LyricOffsetMs.Clamp(off);
             //if (int.TryParse(TxtUpdateRate.Text, out int ur))
             //    cfg.UpdateIntervalMs = ur;
             if (int.TryParse(TxtSyncInterval.Text, out int si))
-                cfg.SyncIntervalMs = si;
+                cfg.SyncIntervalMs = ConfigLimits.LegacySyncIntervalMs.Clamp(si);
             if (int.TryParse(TxtSyncOffset.Text, out int so))
-                cfg.SyncCurrentOffsetMs = so;
+                cfg.SyncCurrentOffsetMs = ConfigLimits.SyncOffsetMs.Clamp(so);   // 允许负值：延后发出
 
             // --- D. 持久化与分发 ---
             cfgSvc.Save();

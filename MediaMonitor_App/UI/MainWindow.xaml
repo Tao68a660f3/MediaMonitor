@@ -97,7 +97,7 @@
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,2">
                                 <TextBlock Text="同步偏移 (ms):" VerticalAlignment="Center" Width="100"/>
-                                <TextBox x:Name="TxtNewSyncOffset" Text="10" Width="60" PreviewTextInput="OnlyNumber_PreviewTextInput" DataObject.Pasting="NumberTextBox_Pasting" LostFocus="NewNumberTextBox_LostFocus"/>
+                                <TextBox x:Name="TxtNewSyncOffset" Text="10" Width="60" ToolTip="正=提前发出 / 负=延后（-3000~3000）" PreviewTextInput="OnlyNumber_PreviewTextInput" DataObject.Pasting="NumberTextBox_Pasting" LostFocus="NewNumberTextBox_LostFocus"/>
                             </StackPanel>
                         </UniformGrid>
 
@@ -212,7 +212,7 @@
                                  所以本项必须插在折叠的「逻辑帧」之前，4 个可见项才能齐占第一行 -->
                             <StackPanel Orientation="Horizontal" Margin="0,2">
                                 <TextBlock Text="同步偏移:" VerticalAlignment="Center" Width="65"/>
-                                <TextBox x:Name="TxtSyncOffset" Text="10" Width="40" PreviewTextInput="OnlyNumber_PreviewTextInput" DataObject.Pasting="NumberTextBox_Pasting" LostFocus="NumberTextBox_LostFocus"/>
+                                <TextBox x:Name="TxtSyncOffset" Text="10" Width="60" ToolTip="正=提前发出 / 负=延后（-3000~3000）" PreviewTextInput="OnlyNumber_PreviewTextInput" DataObject.Pasting="NumberTextBox_Pasting" LostFocus="NumberTextBox_LostFocus"/>
                             </StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,2" Visibility="Collapsed">
                                 <TextBlock Text="逻辑帧(ms):" VerticalAlignment="Center" Width="65"/>

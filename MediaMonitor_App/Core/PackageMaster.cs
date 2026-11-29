@@ -492,8 +492,11 @@ namespace MediaMonitor.Core
             }
             else
             {
-                // 只有在播放时才应用偏移；暂停/停止时透传真实进度，避免硬件端位置漂移
-                double offset = _isPlaying ? Config.SyncCurrentOffsetMs : 0;
+                // 只有在播放时才应用偏移；暂停/停止时透传真实进度，避免硬件端位置漂移。
+                // 范围钳位走 ConfigLimits（±3000）：手改 config.json 也不能把进度推到离谱的位置。
+                double offset = _isPlaying
+                    ? ConfigLimits.SyncOffsetMs.Clamp(Config.SyncCurrentOffsetMs)
+                    : 0;
                 // 超出偏移区间后才应用偏移 + 下限保护（防负偏移导致 uint 溢出成巨数）
                 safeMs = (uint)Math.Max(0, currentMs + offset);
             }

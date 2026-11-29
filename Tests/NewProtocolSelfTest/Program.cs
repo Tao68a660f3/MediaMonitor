@@ -628,6 +628,275 @@ internal static class Program
 
         var none = new OffsetTimelineSource(new FixedTimelineSource(null), 100).GetSnapshot();
         Check("数据源为 null（无会话）→ 仍为 null（发包层据此不发时间轴）", none == null);
+
+        // --- 与 Legacy PackageMaster.SendSyncPacket 对齐的两条规则 ---
+        var pausedSrc = new FixedTimelineSource(new TimelineSnapshot(false, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(100)));
+        var paused = new OffsetTimelineSource(pausedSrc, 250).GetSnapshot();
+        Check("R10 暂停态不加偏移（防硬件端位置漂移）",
+              (paused is { } p4) && (Math.Abs(p4.Position.TotalMilliseconds - 10000) < 0.001));
+
+        var zeroSrc = new FixedTimelineSource(new TimelineSnapshot(true, TimeSpan.Zero, TimeSpan.FromSeconds(100)));
+        var zero = new OffsetTimelineSource(zeroSrc, 250).GetSnapshot();
+        Check("R10 位置 0 不加偏移（0ms = 起点锚点）",
+              (zero is { } p5) && (p5.Position == TimeSpan.Zero));
+
+        // --- 偏移量自身也钳位（ConfigLimits.SyncOffsetMs = ±3000）：正负都保护 ---
+        Check("R10 偏移量钳位 +3000（正数保护）", new OffsetTimelineSource(src, 99999).OffsetMs == 3000);
+        Check("R10 偏移量钳位 -3000（负数保护）", new OffsetTimelineSource(src, -99999).OffsetMs == -3000);
+    }
+
+    /* ---------------- R21：时间轴发包调度（伪时钟） ---------------- */
+
+    /// <summary>伪时钟：完全可控，用于验证"间隔 / 护栏 / seek 判定"这类纯时间逻辑</summary>
+    private sealed class ManualClock
+    {
+        public long Now { get; private set; }
+
+        public void Advance(long ms) => Now += ms;
+    }
+
+    /// <summary>可编排的数据源：随时换快照 / 注入异常（验证 Tick 的异常隔离）</summary>
+    private sealed class ScriptedTimelineSource : ITimelineSource
+    {
+        public TimelineSnapshot? Snapshot;
+        public Exception? Fault;
+
+        public TimelineSnapshot? GetSnapshot() => (Fault != null) ? throw Fault : Snapshot;
+    }
+
+    /// <summary>把会话推到 Active（不经真实握手：LinkUp 发 HELLO，再直接喂 SESSION_START）</summary>
+    private static void ActivateSession(SessionManager session)
+    {
+        session.LinkUp();
+        session.OnFrame(MakeFrame(NpType.System, NpSysCode.SessionStart,
+                                  new byte[] { 0, 0, 0, 1 }, 1, 0, 0));
+    }
+
+    /// <summary>把 RecordingTransport 里按顺序攒下的字节解成帧（断言 MEDIA / TIMELINE 的先后）</summary>
+    private static List<NpFrame> DecodeSent(RecordingTransport transport)
+    {
+        var parser = new NpStreamParser();
+        var frames = new List<NpFrame>();
+        parser.FrameReceived += f => frames.Add(f);
+
+        foreach (byte[] b in transport.Sent)
+        {
+            parser.Feed(b);
+        }
+        return frames;
+    }
+
+    /// <summary>
+    /// R21：时间轴发包调度（对齐 Legacy PackageMaster）。
+    ///
+    /// <para>回归的重点是"<b>1500ms 的 seek 阈值只在 ~10ms 的采样窗口内衡量</b>"：
+    /// 旧实现拿它去比"距上一帧发出的差"，窗口 = intervalMs，于是间隔一超过 1.5s
+    /// 就每帧都判 seek，实际节拍被钉死在 ~1.51s（用例 a 直接复现）。</para>
+    /// </summary>
+    private static void TestTimelineSchedule()
+    {
+        Console.WriteLine("R21 时间轴发包调度（伪时钟：节拍 / seek 判定 / 护栏补发 / 异常隔离 / MEDIA 顺序）");
+
+        static TimelineSnapshot Snap(double ms, bool playing = true)
+            => new TimelineSnapshot(playing, TimeSpan.FromMilliseconds(ms), TimeSpan.FromMinutes(10));
+
+        /* (a) 大间隔不再被 1.5s 钉住：interval=3000 + 1x 播放 */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 3000, nowMs: () => clock.Now);
+
+            for (int t = 10; t <= 60000; t += 10)
+            {
+                clock.Advance(10);
+                src.Snapshot = Snap(t);
+                pump.TickOnce();
+            }
+
+            Check("R21a interval=3000/1x：60s 内 20 帧（旧实现会 39 帧）", pump.StatTimelineTx == 20);
+            Check("R21a 全部按 Due 发送（seek 误判 = 0）",
+                  (pump.StatSentDue == 20) && (pump.StatSentSeek == 0));
+        }
+
+        /* (b) 高倍速播放不误判 seek：interval=500 + 4x */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 500, nowMs: () => clock.Now);
+
+            for (int i = 0; i < 1000; i++)          // 1000 拍 = 10s 墙钟 = 40s 媒体进度（4x）
+            {
+                clock.Advance(10);
+                src.Snapshot = Snap(i * 40);
+                pump.TickOnce();
+            }
+
+            Check("R21b interval=500 + 4x：不误判 seek", pump.StatSentSeek == 0);
+            Check("R21b 10s 内 20 帧（节拍不受倍速影响）", pump.StatTimelineTx == 20);
+        }
+
+        /* (c) 真正的跳变（拖动进度条）仍立即补发，之后回到正常节拍 */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 3000, nowMs: () => clock.Now);
+
+            clock.Advance(10);
+            src.Snapshot = Snap(1000);
+            pump.TickOnce();                                    // #1 Due（首帧）
+
+            for (int t = 20; t <= 1000; t += 10)                // 正常播放到 1000ms
+            {
+                clock.Advance(10);
+                src.Snapshot = Snap(t);
+                pump.TickOnce();
+            }
+
+            clock.Advance(10);                                  // t = 1010
+            src.Snapshot = Snap(6010);                          // +5010ms：跳到 6s 处
+            pump.TickOnce();
+            Check("R21c 跳变立即补发（Seek=1）",
+                  (pump.StatTimelineTx == 2) && (pump.StatSentSeek == 1));
+
+            for (int t = 1020; t <= 4010; t += 10)              // 继续播放到 t=4010（距 #2 满 3000ms）
+            {
+                clock.Advance(10);
+                src.Snapshot = Snap(6010 + (t - 1010));
+                pump.TickOnce();
+            }
+            Check("R21c 之后恢复 3000ms 节拍（Due=2，共 3 帧）",
+                  (pump.StatTimelineTx == 3) && (pump.StatSentDue == 2) && (pump.StatSentSeek == 1));
+        }
+
+        /* (d) PublishNow 之后紧接的一拍不重复发（采样基线已推进） */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 500, nowMs: () => clock.Now);
+
+            clock.Advance(10);
+            src.Snapshot = Snap(1000);
+            pump.PublishNow();
+            Check("R21d PublishNow 立即发一帧（Immediate=1）",
+                  (pump.StatTimelineTx == 1) && (pump.StatImmediateTx == 1));
+
+            clock.Advance(10);
+            src.Snapshot = Snap(1010);
+            pump.TickOnce();
+            Check("R21d 紧接的一拍不重复发", pump.StatTimelineTx == 1);
+
+            clock.Advance(500);                                 // 距上一帧 510ms
+            src.Snapshot = Snap(1510);
+            pump.TickOnce();
+            Check("R21d 到点按 Due 发第二帧（没有假 seek）",
+                  (pump.StatTimelineTx == 2) && (pump.StatSentDue == 1) && (pump.StatSentSeek == 0));
+        }
+
+        /* (e) 护栏只延后不丢弃：被拦下的即时帧由下一拍补发 */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 500, nowMs: () => clock.Now);
+
+            clock.Advance(10);
+            src.Snapshot = Snap(1000);
+            pump.PublishNow();                                  // #1
+
+            clock.Advance(50);                                  // 距 #1 仅 50ms < MinGap(125)
+            src.Snapshot = Snap(1050);
+            pump.PublishNow();
+            Check("R21e 护栏拦下：帧数仍为 1，并记一次延后",
+                  (pump.StatTimelineTx == 1) && (pump.StatDeferredImmediate == 1));
+
+            clock.Advance(80);                                  // now=140，距 #1 = 130ms ≥ 125
+            src.Snapshot = Snap(1130);
+            pump.TickOnce();
+            Check("R21e 下一拍补发（Immediate=2）",
+                  (pump.StatTimelineTx == 2) && (pump.StatImmediateTx == 2));
+        }
+
+        /* (f) 数据源抛异常不外泄（Timer 回调里的未捕获异常会直接带走进程） */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource();
+            using var scheduler = new NewSendScheduler(new RecordingTransport(), frameIntervalMs: 0);
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 500, nowMs: () => clock.Now);
+
+            clock.Advance(10);
+            src.Snapshot = Snap(1000);
+            pump.PublishNow();
+
+            long tx = pump.StatTimelineTx;
+            src.Fault = new InvalidOperationException("数据源炸了");
+            Exception? leaked = null;
+            try
+            {
+                clock.Advance(600);
+                pump.TickOnce();
+                pump.PublishNow();
+            }
+            catch (Exception ex)
+            {
+                leaked = ex;
+            }
+
+            Check("R21f 数据源异常被吞掉（不外泄）", leaked == null);
+            Check("R21f 异常期间一帧都不发", pump.StatTimelineTx == tx);
+        }
+
+        /* (g) 切歌顺序：MEDIA 必须先于 TIMELINE（优先级 2 < 3，靠 HoldFor 让路） */
+        {
+            var clock = new ManualClock();
+            var src = new ScriptedTimelineSource { Snapshot = Snap(1000) };
+            var transport = new RecordingTransport();
+            using var scheduler = new NewSendScheduler(transport, frameIntervalMs: 0);
+            scheduler.Start();
+            using var session = new SessionManager(scheduler);
+            ActivateSession(session);
+            var media = new MediaPublisher(session);
+            using var pump = new TimelinePump(session, src, intervalMs: 500, nowMs: () => clock.Now);
+
+            scheduler.WaitDrainedAsync(1000).GetAwaiter().GetResult();   // 排空 HELLO
+
+            media.Publish("新歌", "新歌手", "新专辑");
+            scheduler.WaitDrainedAsync(1000).GetAwaiter().GetResult();   // MEDIA 已上线
+            int sentBefore = transport.Sent.Count;
+
+            pump.HoldFor(30);                                   // 让 MEDIA 先占一个调度槽
+            pump.PublishNow();
+            Check("R21g 让路期间不发时间轴（改记为待补发）",
+                  (pump.StatTimelineTx == 0) && (pump.StatDeferredImmediate == 1));
+
+            clock.Advance(31);
+            pump.TickOnce();
+            scheduler.WaitDrainedAsync(1000).GetAwaiter().GetResult();
+
+            var frames = DecodeSent(transport);
+            int mediaIdx = frames.FindIndex(f => f.Type == NpType.Media);
+            int timelineIdx = frames.FindIndex(f => f.Type == NpType.Timeline);
+
+            Check("R21g MEDIA 在 TIMELINE 之前发出",
+                  (mediaIdx >= 0) && (timelineIdx >= 0) && (mediaIdx < timelineIdx));
+            Check("R21g 让路后时间轴确实补发了一帧",
+                  (pump.StatTimelineTx == 1) && (transport.Sent.Count > sentBefore));
+        }
     }
 
     /* ---------------- R11：配置容错 + 双配置文件（P6） ---------------- */
@@ -1868,6 +2137,8 @@ internal static class Program
         TestRgb565();
         Console.WriteLine();
         TestOffsetSource();
+        Console.WriteLine();
+        TestTimelineSchedule();
         Console.WriteLine();
         TestConfig();
         Console.WriteLine();

@@ -72,23 +72,23 @@ namespace MediaMonitor
             // 波特率是可编辑 ComboBox：手输的值也算数
             if (int.TryParse(ComboNewBaud.Text, out int baud))
             {
-                cfg.BaudRate = Math.Clamp(baud, 1200, 4000000);
+                cfg.BaudRate = ConfigLimits.BaudRate.Clamp(baud);
             }
 
             cfg.TcpRemoteIp = TxtNewIp.Text.Trim();
             if (int.TryParse(TxtNewPort.Text, out int nport))
             {
-                cfg.TcpRemotePort = Math.Clamp(nport, 1, 65535);
+                cfg.TcpRemotePort = ConfigLimits.Port.Clamp(nport);
             }
 
-            // --- B. 时间轴 ---
+            // --- B. 时间轴（范围统一走 ConfigLimits：界面 / 落盘 / 运行期同一份） ---
             if (int.TryParse(TxtNewSyncInterval.Text, out int si))
             {
-                cfg.SyncIntervalMs = Math.Clamp(si, 50, 30000);
+                cfg.SyncIntervalMs = ConfigLimits.NewSyncIntervalMs.Clamp(si);
             }
             if (int.TryParse(TxtNewSyncOffset.Text, out int so))
             {
-                cfg.SyncCurrentOffsetMs = Math.Clamp(so, -1000, 1000);
+                cfg.SyncCurrentOffsetMs = ConfigLimits.SyncOffsetMs.Clamp(so);   // 允许负值：延后发出
             }
 
             // --- C. 歌词目录 ---
@@ -208,16 +208,17 @@ namespace MediaMonitor
             {
                 if (int.TryParse(tb.Text, out int val))
                 {
+                    // 合法范围统一在 ConfigLimits 里维护（界面/落盘/运行期共用一份）
                     switch (tb.Name)
                     {
                         case "TxtNewPort":
-                            tb.Text = Math.Clamp(val, 1, 65535).ToString();
+                            tb.Text = ConfigLimits.Port.Clamp(val).ToString();
                             break;
                         case "TxtNewSyncInterval":
-                            tb.Text = Math.Clamp(val, 50, 30000).ToString();
+                            tb.Text = ConfigLimits.NewSyncIntervalMs.Clamp(val).ToString();
                             break;
                         case "TxtNewSyncOffset":
-                            tb.Text = Math.Clamp(val, -1000, 1000).ToString();
+                            tb.Text = ConfigLimits.SyncOffsetMs.Clamp(val).ToString();   // 正负都合法（±3000）
                             break;
                     }
                 }
@@ -230,7 +231,7 @@ namespace MediaMonitor
             {
                 if (int.TryParse(cb.Text, out int baud))
                 {
-                    cb.Text = Math.Clamp(baud, 1200, 4000000).ToString();
+                    cb.Text = ConfigLimits.BaudRate.Clamp(baud).ToString();
                 }
                 else if (!string.IsNullOrWhiteSpace(cb.Text))
                 {

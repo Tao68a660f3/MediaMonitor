@@ -33,10 +33,14 @@ namespace MediaMonitor.Core
         public int TcpRemotePort { get; set; } = 9100;
 
         // === 时间轴（规范 §7）===
-        /// <summary>时间轴推送间隔(ms)：100~30000，默认 500（与 Legacy 的 SyncIntervalMs 同量级）</summary>
+        /// <summary>时间轴推送间隔(ms)：合法范围见 <see cref="ConfigLimits.NewSyncIntervalMs"/>（50~30000），默认 500</summary>
         public int SyncIntervalMs { get; set; } = 500;
 
-        /// <summary>同步偏移(ms)：正值 = 提前发出，用于补偿链路单向延迟（可参考「测延迟」测出的 Base）</summary>
+        /// <summary>
+        /// 同步偏移(ms)：<b>正 = 提前发出、负 = 延后</b>，用于补偿链路单向延迟（可参考「测延迟」测出的 Base）。
+        /// 合法范围见 <see cref="ConfigLimits.SyncOffsetMs"/>（±3000，界面 / 落盘 / 运行期共用）；
+        /// 界面「同步偏移 (ms)」允许填负数。
+        /// </summary>
         public int SyncCurrentOffsetMs { get; set; } = 10;
 
         // === 歌词 ===
