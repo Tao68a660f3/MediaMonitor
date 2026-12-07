@@ -1569,6 +1569,169 @@ internal static class Program
     }
 
 
+    /* ---------------- R22：LRC 解析边界（分钟 > 59 / 多行时间标签 / 译文外挂 / offset 逐字非负） ---------------- */
+
+    /// <summary>
+    /// R22：固定 <see cref="LrcLyricParser"/> 的边界行为：
+    /// 1) 分钟 ≥ 60 的时间标签（mm:ss[.ff|.fff]）必须正确换算，不再因为 TimeSpan.TryParse 的分钟上限丢行；
+    /// 2) 一行多个行时间标签（[00:10.00][01:00.00]副歌）按“同一句在多个时间重复”展开成多条同内容行，
+    ///    且增强型 LRC 的尖括号逐字标签不会被误当成第二个行时间标签；
+    /// 3) 译文外挂只认“紧邻上一行 + 时间标签完全相同”（毫秒数值比较），每行只认第一个译文，
+    ///    多余的同时间戳行 / 空占位行按“不支持这种写法”直接丢弃；
+    /// 4) [offset:N] 把行收敛到 0ms 时，异常早于行首的逐字时间不能变成负值；
+    /// 5) 同时间戳的并列行稳定排序，保持文件顺序。
+    /// </summary>
+    private static void TestLyricParserBounds()
+    {
+        Console.WriteLine("R22 LRC 解析边界（分钟 > 59 / 多行时间标签 / 译文外挂 / offset 逐字非负）");
+
+        string dir = Path.Combine(Path.GetTempPath(), "np_lrc_r22_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        var parser = new LrcLyricParser();
+
+        try
+        {
+            // ---- 1. 分钟 > 59：整行 + 逐字都要留下，正常时间戳不受影响 ----
+            string longPath = Path.Combine(dir, "long.lrc");
+            File.WriteAllText(longPath,
+                "[00:00.00]零\n" +
+                "[00:03.50]三点五\n" +
+                "[62:15.00]长曲\n" +
+                "[62:15.500]长曲毫秒\n" +
+                "[99:59.99]<99:59.99>逐字<100:00.00>下一字\n",
+                new UTF8Encoding(false));
+
+            List<LyricLine> longLines = parser.Parse(longPath).Lines;
+            Check("R22 分钟 > 59：5 行全部保留（旧实现会丢 3 行）", longLines.Count == 5);
+            Check("R22 正常时间戳不变：00:03.50 → 3500ms",
+                  (longLines.Count == 5) && (longLines[1].Time.TotalMilliseconds == 3500));
+            Check("R22 62:15.00 → 62 分 15 秒（分钟不再被 TimeSpan 的 0~59 限制卡住）",
+                  (longLines.Count == 5) &&
+                  (longLines[2].Time == TimeSpan.FromMinutes(62) + TimeSpan.FromSeconds(15)));
+            Check("R22 62:15.500 → 62 分 15.5 秒",
+                  (longLines.Count == 5) && (longLines[3].Time.TotalMilliseconds == 3735500));
+            Check("R22 逐字时间同样支持 > 59 分钟（99:59.99 / 100:00.00）",
+                  (longLines.Count == 5) && (longLines[4].Words.Count == 2) &&
+                  (longLines[4].Words[0].Time.TotalMilliseconds == 5999990) &&
+                  (longLines[4].Words[1].Time == TimeSpan.FromMinutes(100)));
+
+            // ---- 2. 多行时间标签：同一句在多个时间重复；尖括号逐字标签不被误吞 ----
+            string multiPath = Path.Combine(dir, "multi.lrc");
+            File.WriteAllText(multiPath,
+                "[00:10.00]单行\n" +
+                "[00:20.00][01:20.00]副歌\n" +
+                "[00:30.00] [01:30.00] 带空格\n" +
+                "[01:00.00][00:10.00]反序\n" +
+                "[00:40.00]尾\n" +
+                "[00:50.00]<00:50.00>逐字<00:51.00>歌词\n",
+                new UTF8Encoding(false));
+
+            List<LyricLine> multiLines = parser.Parse(multiPath).Lines;
+            Check("R22 多行时间标签：2 个标签展开成 2 条同内容行",
+                  (multiLines.Count(l => l.Content == "副歌") == 2) &&
+                  multiLines.Any(l => (l.Content == "副歌") && (l.Time == TimeSpan.FromSeconds(20))) &&
+                  multiLines.Any(l => (l.Content == "副歌") && (l.Time == TimeSpan.FromSeconds(80))));
+            Check("R22 标签之间允许空格：[00:30.00] [01:30.00] 也展开",
+                  multiLines.Any(l => (l.Content == "带空格") && (l.Time == TimeSpan.FromSeconds(30))) &&
+                  multiLines.Any(l => (l.Content == "带空格") && (l.Time == TimeSpan.FromSeconds(90))));
+            Check("R22 增强型逐字标签不会被当成第二行时间（只有 1 条、2 个词）",
+                  (multiLines.Count(l => l.Content == "逐字歌词") == 1) &&
+                  (multiLines.First(l => l.Content == "逐字歌词").Words.Count == 2));
+            Check("R22 反序多标签按时间归一化：[01:00.00][00:10.00] 展开为 10s / 60s",
+                  (multiLines.Count(l => l.Content == "反序") == 2) &&
+                  multiLines.Any(l => (l.Content == "反序") && (l.Time == TimeSpan.FromSeconds(10))) &&
+                  multiLines.Any(l => (l.Content == "反序") && (l.Time == TimeSpan.FromSeconds(60))));
+
+            // ---- 3. 译文外挂：时间完全相同 + 紧邻上一行 + 只认第一个 ----
+            string transPath = Path.Combine(dir, "trans.lrc");
+            File.WriteAllText(transPath,
+                "[00:10.00]第一句\n" +
+                "[00:20.00]第二句\n" +
+                "[00:10.00]乱序译文\n" +
+                "[00:30.00]第三句\n" +
+                "[00:30.02]差20ms\n" +
+                "[00:40.00]第四句\n" +
+                "[00:40.00]第四句译文\n" +
+                "[00:40.00]多余译文\n" +
+                "[00:50.00]<00:50.00>逐字<00:51.00>歌词\n" +
+                "[00:50.00]逐字译文\n" +
+                "[01:00.00]第五句\n" +
+                "[01:00.00]\n",
+                new UTF8Encoding(false));
+
+            List<LyricLine> transLines = parser.Parse(transPath).Lines;
+            Check("R22 译文外挂后总行数 = 8（多余译文 / 空占位行被丢弃）", transLines.Count == 8);
+            Check("R22 乱序同时间戳行不挂到第一句（第一句无译文，独立行保留）",
+                  transLines.Any(l => (l.Content == "第一句") && (l.Translation.Length == 0)) &&
+                  transLines.Any(l => l.Content == "乱序译文"));
+            Check("R22 相差 20ms 不算外挂：第三句无译文、独立行保留",
+                  transLines.Any(l => (l.Content == "第三句") && (l.Translation.Length == 0)) &&
+                  transLines.Any(l => (l.Content == "差20ms") && (l.Time.TotalMilliseconds == 30020)));
+            Check("R22 完全相同才外挂：第四句.Translation = 第四句译文",
+                  transLines.Any(l => (l.Content == "第四句") && (l.Translation == "第四句译文")));
+            Check("R22 只认第一个译文：多余同时间戳行被丢弃",
+                  !transLines.Any(l => l.Content == "多余译文"));
+            Check("R22 逐字行 + 同时间戳纯译文行仍可外挂",
+                  transLines.Any(l => (l.Content == "逐字歌词") && (l.Words.Count == 2) &&
+                                      (l.Translation == "逐字译文")));
+            Check("R22 同时间戳的空占位行丢弃：01:00.00 只剩第五句",
+                  (transLines.Count(l => l.Time == TimeSpan.FromSeconds(60)) == 1) &&
+                  transLines.Any(l => (l.Content == "第五句") && (l.Translation.Length == 0)));
+
+            // ---- 3b. 多标签 + 译文：按整组时间标签配对，多余译文丢弃 ----
+            string multiTransPath = Path.Combine(dir, "multi-trans.lrc");
+            File.WriteAllText(multiTransPath,
+                "[00:10.00][01:00.00]副歌\n" +
+                "[00:10.00][01:00.00]副歌译文\n" +
+                "[00:10.00][01:00.00]多余译文\n",
+                new UTF8Encoding(false));
+
+            List<LyricLine> multiTransLines = parser.Parse(multiTransPath).Lines;
+            Check("R22 多标签 + 译文：两处重复都挂同一个译文，多余译文丢弃",
+                  (multiTransLines.Count == 2) &&
+                  multiTransLines.All(l => (l.Content == "副歌") && (l.Translation == "副歌译文")) &&
+                  !multiTransLines.Any(l => l.Content == "多余译文"));
+
+            // ---- 4. offset 收敛：异常早于行首的逐字时间不出现负值 ----
+            string offsetPath = Path.Combine(dir, "offset.lrc");
+            File.WriteAllText(offsetPath,
+                "[offset:5000]\n" +
+                "[00:05.00]<00:04.90>早<00:05.20>晚\n" +
+                "[00:08.00]正常\n",
+                new UTF8Encoding(false));
+
+            LyricParseResult offsetResult = parser.Parse(offsetPath);
+            List<LyricLine> offsetLines = offsetResult.Lines;
+            Check("R22 [offset:5000] 行收敛到 0ms",
+                  (offsetLines.Count == 2) && (offsetLines[0].Time == TimeSpan.Zero));
+            Check("R22 早于行首的逐字时间被钳到行起点（不是负值）",
+                  (offsetLines.Count == 2) && (offsetLines[0].Words.Count == 2) &&
+                  (offsetLines[0].Words[0].Time == TimeSpan.Zero) &&
+                  (offsetLines[0].Words[0].Time >= offsetLines[0].Time));
+            Check("R22 正常逐字相对节奏不变：晚字 = 200ms",
+                  (offsetLines.Count == 2) && (offsetLines[0].Words[1].Time.TotalMilliseconds == 200));
+            Check("R22 offset 后其余行照常提前：00:08.00 → 00:03.00",
+                  (offsetLines.Count == 2) && (offsetLines[1].Time == TimeSpan.FromSeconds(3)));
+
+            // ---- 5. 稳定排序：同时间戳并列行保持文件顺序 ----
+            string tiePath = Path.Combine(dir, "tie.lrc");
+            File.WriteAllText(tiePath,
+                "[00:10.00]主行\n" +
+                "[00:10.00]<00:10.00>逐字<00:11.00>歌词\n",
+                new UTF8Encoding(false));
+
+            List<LyricLine> tieLines = parser.Parse(tiePath).Lines;
+            Check("R22 稳定排序：同时间戳并列行保持文件顺序（主行 → 逐字行）",
+                  (tieLines.Count == 2) && (tieLines[0].Content == "主行") &&
+                  (tieLines[1].Content == "逐字歌词"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* 清理失败不影响判定 */ }
+        }
+    }
+
     /* ---------------- R17：歌词元数据匹配（标题优先 + 专辑/歌手回退 + 格式插件） ---------------- */
 
     /// <summary>
@@ -2151,6 +2314,8 @@ internal static class Program
         TestAppInfo();
         Console.WriteLine();
         TestLyricResource();
+        Console.WriteLine();
+        TestLyricParserBounds();
         Console.WriteLine();
         TestLyricMatching();
         Console.WriteLine();
