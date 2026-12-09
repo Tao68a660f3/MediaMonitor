@@ -92,6 +92,9 @@ namespace MediaMonitor.Services
         /// <summary>发包间隔(ms)，默认 100ms</summary>
         public int PingIntervalMs { get; set; } = 100;
 
+        /// <summary>发包间隔下限(ms)：配置成 0 或负值时用它兜底，避免忙等。</summary>
+        private const int MinPingIntervalMs = 10;
+
         /// <summary>滑动窗口容量（样本数）</summary>
         public int WindowSize { get; private set; } = 30;
 
@@ -252,7 +255,7 @@ namespace MediaMonitor.Services
 
                 try
                 {
-                    await Task.Delay(Math.Max(10, PingIntervalMs), token);
+                    await Task.Delay(Math.Max(MinPingIntervalMs, PingIntervalMs), token);
                 }
                 catch (OperationCanceledException)
                 {

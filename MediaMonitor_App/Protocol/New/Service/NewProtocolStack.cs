@@ -48,6 +48,9 @@ namespace MediaMonitor.Protocol.New.Service
         private bool _tearingDown;             // 主动拆链路标志：抑制传输层回抛的"断线"事件
         private ProtocolState _lastSessionState = ProtocolState.Idle;   // 用于区分"状态跃迁"与"同状态重复通知"
 
+        /// <summary>MEDIA 让路下限(ms)：SendIntervalMs 配 0 时使用，确保 TIMELINE 不会抢在 MEDIA 前面。</summary>
+        private const int MinMediaHoldMs = 20;
+
         /* ---- 连接 / 重试：重试次数与退避都定义在 NpReconnectPolicy 里 ---- */
 
         // 串行化"拆旧链路 + 建新链路"：并发打开会同时挂两条连接（第二条会把在用的那条顶掉）。
@@ -79,7 +82,7 @@ namespace MediaMonitor.Protocol.New.Service
             _comTransportFactory = comTransportFactory;     // app 传串口传输的实现；协议层不依赖串口服务
 
             // 会话心跳：10ms 驱动 SessionManager.Tick（重传/超时）
-            _tickTimer = new Timer(_ => SafeTick(), null, 0, 10);
+            _tickTimer = new Timer(_ => SafeTick(), null, 0, MediaTiming.PollIntervalMs);
 
             // 业务数据源（只读复用，不反向依赖）
             _smtc.OnMediaUpdated += OnMediaUpdated;
@@ -703,10 +706,9 @@ namespace MediaMonitor.Protocol.New.Service
                 return;                                       // 未启用新协议栈（Legacy 模式）：不重复解析歌词
             }
 
-            // 标签没变（Duration / Reload）时歌词内容必然相同，不重扫目录；
+            // 标签没变（Duration）时歌词内容必然相同，不重扫目录；
             // 但 MEDIA 帧仍要重发：硬件靠它重新协商资源 —— 同内容命中 NOT_MODIFIED，
-            // 封面变了（同标签的另一份文件，如 FLAC/MP3 副本）就整份重传。
-            // 这是"标签/时长都相同、只有封面不同"唯一能让硬件刷新的通路。
+            // 时长变了（不同版本/转码）就整份重传。
             if (change.Kind == MediaChangeKind.Metadata)
             {
                 LoadLyricsForCurrent();
@@ -722,8 +724,8 @@ namespace MediaMonitor.Protocol.New.Service
             // "时间轴先到、元数据后到"，对端就会用旧标题/旧歌词渲染新曲目的进度。
             // 先让 MEDIA 占掉一个调度槽（HoldFor），时间轴到点后由 TimelinePump 自己补帧；
             // 对应 Legacy 里"避免 0x11 抢在 0x10 前面"的那套处理。
-            // SendIntervalMs 可配 0（不节流），此时用 20ms 兜底 —— 肉眼无感，但足以让 MEDIA 先出队。
-            _timeline?.HoldFor(Math.Max(_cfg.SendIntervalMs, 20));
+            // SendIntervalMs 可配 0（不节流），此时用 MinMediaHoldMs 兜底 —— 肉眼无感，但足以让 MEDIA 先出队。
+            _timeline?.HoldFor(Math.Max(_cfg.SendIntervalMs, MinMediaHoldMs));
             _timeline?.PublishNow();
         }
 

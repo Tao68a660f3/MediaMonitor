@@ -107,13 +107,10 @@ namespace MediaMonitor.Services
         // 只保留这一个事实源（历史上 NewProtocolStack 另有一份，导致 NOT_READY 假死）。
         private readonly ThumbnailState _thumbState = new ThumbnailState();
 
-        // 曲目身份判定：标签 + 时长 + 一次性"加载"证据（位置回绕 / 播放状态过渡）。
-        // 三字段 diff 不足以识别"同标签的另一份文件"（FLAC/MP3 副本，封面不同）。
-        // 所有调用都在 _sessionGate 内，保证与 _lastStatus / _lastTimeline 的更新串行。
+        // 曲目身份判定：标签变化 → Metadata；标签相同但有效时长不同 → Duration。
+        // 不使用时间窗口 / 位置回绕去猜"加载完成"，只比较 SMTC 明确给出的属性值。
+        // 所有调用都在 _sessionGate 内，保证与 _lastTimeline / 封面状态的更新串行。
         private readonly TrackChangeDetector _detector = new TrackChangeDetector();
-
-        /// <summary>空属性事件先等一小段时间再清场：避免切歌过渡期的空事件造成无谓闪屏。</summary>
-        private const int EmptyMediaGraceMs = 350;
 
         /// <summary>封面读取失败的有限重试（切歌瞬间 COMException 很常见）。</summary>
         private const int ThumbnailReadRetries = 2;
@@ -264,11 +261,15 @@ namespace MediaMonitor.Services
                             }
 
                             migratedTo = replacement;
+                            System.Diagnostics.Debug.WriteLine(
+                                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 会话对象重建，同 AUMID 平滑迁移");
                         }
                         else
                         {
                             // 没有同 AUMID 的替代会话 → 播放器真的退出了
                             notifyCleared = DetachCurrentSessionLocked(notify: true);
+                            System.Diagnostics.Debug.WriteLine(
+                                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 当前会话消失 → 清场");
                         }
                     }
                 }
@@ -435,6 +436,8 @@ namespace MediaMonitor.Services
             }
 
             UnbindSession(session);
+            System.Diagnostics.Debug.WriteLine(
+                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 解绑会话（播放器退出/换源）");
 
             // 丢弃会话：让旧会话所有在途的媒体读取全部失效
             _mediaGate.InvalidateAll();
@@ -588,6 +591,9 @@ namespace MediaMonitor.Services
         /// </summary>
         public void SelectSession(GlobalSystemMediaTransportControlsSession? session)
         {
+            System.Diagnostics.Debug.WriteLine(
+                $"[切歌] {DateTime.Now:HH:mm:ss.fff} SelectSession({(session == null ? "null" : session.SourceAppUserModelId)})");
+
             bool notifyCleared = false;
             bool bound = false;
 
@@ -742,9 +748,6 @@ namespace MediaMonitor.Services
                 }
 
                 var timeline = sender.GetTimelineProperties();
-                TimeSpan duration = ClampDuration(timeline.EndTime - timeline.StartTime);
-
-                MediaChange? change = null;
 
                 lock (_sessionGate)
                 {
@@ -753,26 +756,9 @@ namespace MediaMonitor.Services
                         return;
                     }
 
+                    // 时间轴只更新进度缓存，不参与换曲判定：
+                    // 换曲只看属性事件里的标签/时长，事件先后不影响结论。
                     StoreProgressCacheLocked(sender, timeline, null, updateAnchor: false);
-
-                    // 属性读取期间不判定（等 ApplyMedia 用同一份时间轴合并判定），
-                    // 但位置回绕仍会被 detector 记录，供那次判定使用。
-                    bool allowNotify = Volatile.Read(ref _mediaUpdatePending) == 0;
-                    MediaChangeKind kind = _detector.OnTimeline(timeline.Position, duration, allowNotify);
-
-                    if (kind != MediaChangeKind.None)
-                    {
-                        _thumbState.Reset();      // 同标签的另一份文件可能换封面
-
-                        change = new MediaChange(
-                            CurrentTitle ?? "", CurrentArtist ?? "", CurrentAlbum ?? "", duration, kind);
-                    }
-                }
-
-                if (change != null)
-                {
-                    MediaChange value = change.Value;
-                    SafeInvoke(() => OnMediaUpdated?.Invoke(value));
                 }
             }
             catch (Exception ex)
@@ -807,6 +793,8 @@ namespace MediaMonitor.Services
                     catch { /* 取不到就用缓存里的位置，下一次时间轴刷新会纠正 */ }
                 }
 
+                bool statusChanged;
+
                 lock (_sessionGate)
                 {
                     if (!ReferenceEquals(sender, _currentSession))
@@ -814,26 +802,14 @@ namespace MediaMonitor.Services
                         return;
                     }
 
-                    // "Changing / Stopped / Closed → Playing / Opened" 与位置回绕并列作为"加载"证据：
-                    // 有的播放器用 Changing 表达曲目加载，但不保证一定发时间轴事件；
-                    // 这里只登记证据，不假定任何事件先后。
-                    var previousStatus = _lastStatus;
-                    bool intoPlayback =
-                        ((status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) ||
-                         (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Opened)) &&
-                        ((previousStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Changing) ||
-                         (previousStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped) ||
-                         (previousStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed));
-
-                    if (intoPlayback)
-                    {
-                        _detector.OnPlaybackTransition(true);
-                    }
-
+                    statusChanged = (_lastStatus != status);
                     StoreProgressCacheLocked(sender, anchorTimeline, playback, updateAnchor: true);
                 }
 
-                SafeInvoke(() => PlaybackChanged?.Invoke(status));
+                if (statusChanged)
+                {
+                    SafeInvoke(() => PlaybackChanged?.Invoke(status));
+                }
             }
             catch (Exception ex)
             {
@@ -922,11 +898,6 @@ namespace MediaMonitor.Services
 
                 if ((props == null) || string.IsNullOrEmpty(props.Title))
                 {
-                    if (!readOk && !immediate)
-                    {
-                        return;                   // 事件驱动读取失败：保持现状，等下一次事件
-                    }
-
                     if (immediate)
                     {
                         // 用户主动切换到"空会话"：按实际状态立即清场（不再显示上一首）
@@ -934,7 +905,11 @@ namespace MediaMonitor.Services
                     }
                     else
                     {
-                        await ClearMediaAfterGraceAsync(sender, seq).ConfigureAwait(false);
+                        // 空属性 ≠ 媒体身份消失：播放器切歌过渡、暂时读不到元数据都会经过这里。
+                        // 保留最后有效状态（标题/时长/封面/进度），等下一次属性事件；
+                        // 真正的清场只由"会话从 GetSessions() 消失"驱动。
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[切歌] {DateTime.Now:HH:mm:ss.fff} 属性暂时为空（seq={seq}，读取{(readOk ? "成功" : "失败")}），保留最后有效状态");
                     }
                     return;
                 }
@@ -952,7 +927,6 @@ namespace MediaMonitor.Services
             GlobalSystemMediaTransportControlsSessionMediaProperties props,
             long seq)
         {
-            TimeSpan? timelinePosition = null;
             TimeSpan timelineDuration = TimeSpan.Zero;
 
             lock (_sessionGate)
@@ -968,18 +942,15 @@ namespace MediaMonitor.Services
 
                 if (_lastTimeline is { } cached)
                 {
-                    timelinePosition = cached.Position;
                     timelineDuration = ClampDuration(cached.EndTime - cached.StartTime);
                 }
             }
 
-            // 切歌瞬间"媒体属性"与"时间轴"的到达顺序不定：这里主动读一次时间轴，
-            // 把"同标签的另一份文件"（位置回绕 / 时长不同）的证据补齐。
-            // 读失败就用缓存；这次 COM 调用发生在属性读取支线上，不影响发送循环。
+            // 读一次时间轴拿"当前有效时长"：Duration 判定只在这里做（属性事件是曲目属性的权威来源）。
+            // 读失败就用缓存；这次 COM 调用在属性读取支线上，不影响发送循环。
             try
             {
                 var timeline = sender.GetTimelineProperties();
-                timelinePosition = timeline.Position;
                 timelineDuration = ClampDuration(timeline.EndTime - timeline.StartTime);
 
                 lock (_sessionGate)
@@ -992,12 +963,13 @@ namespace MediaMonitor.Services
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[SMTC] 换曲时读取时间轴失败: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[SMTC] 读取时间轴失败: {ex.Message}");
             }
 
             string title = props.Title ?? "";
             string artist = props.Artist ?? "";
             string album = props.AlbumTitle ?? "";
+            string previousTitle = "";
             MediaChangeKind kind;
 
             lock (_sessionGate)
@@ -1011,48 +983,34 @@ namespace MediaMonitor.Services
                     return;                       // 读取时间轴期间已有更新的属性事件/清场应用过：本次结果作废
                 }
 
+                previousTitle = CurrentTitle ?? "";
                 kind = _detector.OnMedia(
-                    new MediaObservation(title, artist, album, (long)timelineDuration.TotalMilliseconds),
-                    timelinePosition);
+                    new MediaObservation(title, artist, album, (long)timelineDuration.TotalMilliseconds));
 
                 if (kind != MediaChangeKind.None)
                 {
-                    _thumbState.Reset();          // 不同文件可能换封面：让资源层重新读取
+                    _thumbState.Reset();          // 换曲：封面可能不同，让资源层重新读取
+
+                    // 新曲目：旧时间轴通常属于上一首，强制下一次 GetCurrentProgress 立即重读一次
+                    _lastProgressCacheAt = DateTimeOffset.MinValue;
                 }
 
                 CurrentTitle = props.Title;
                 CurrentArtist = props.Artist;
                 CurrentAlbum = props.AlbumTitle;
                 _mediaNotified = true;
-
-                // 新曲目：旧时间轴通常属于上一首，强制下一次 GetCurrentProgress 立即重读一次
-                _lastProgressCacheAt = DateTimeOffset.MinValue;
             }
 
             if (kind != MediaChangeKind.None)
             {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[切歌] {DateTime.Now:HH:mm:ss.fff} SMTC 通知 {kind}: '{previousTitle}' → '{title}'，dur={timelineDuration.TotalMilliseconds:F0}ms");
+
                 var change = new MediaChange(title, artist, album, timelineDuration, kind);
                 SafeInvoke(() => OnMediaUpdated?.Invoke(change));
             }
 
             _ = UpdateThumbnailAsync(sender, props.Thumbnail, seq);
-        }
-
-        private async Task ClearMediaAfterGraceAsync(
-            GlobalSystemMediaTransportControlsSession sender, long seq)
-        {
-            await Task.Delay(EmptyMediaGraceMs).ConfigureAwait(false);
-
-            if (!ReferenceEquals(sender, Volatile.Read(ref _currentSession)))
-            {
-                return;
-            }
-            if (_mediaGate.Applied > seq)
-            {
-                return;                           // 期间有更新的非空事件应用过：不是"空会话"
-            }
-
-            ClearMedia(seq, notify: true);
         }
 
         private void ClearMedia(long throughSeq, bool notify)
@@ -1065,6 +1023,9 @@ namespace MediaMonitor.Services
                 {
                     return;                       // 期间已有更新事件应用，不能清掉新内容
                 }
+
+                System.Diagnostics.Debug.WriteLine(
+                    $"[切歌] {DateTime.Now:HH:mm:ss.fff} ClearMedia throughSeq={throughSeq} notify={notify}");
 
                 CurrentTitle = null;
                 CurrentArtist = null;

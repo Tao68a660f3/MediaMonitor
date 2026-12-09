@@ -11,7 +11,8 @@ namespace MediaMonitor.Services
         private readonly SerialPort _port = new SerialPort();
 
         // --- 新增：用于自动轮询的定时器 ---
-        private readonly System.Timers.Timer _scanTimer = new System.Timers.Timer(2000); // 2000ms 周期
+        private const int PortScanIntervalMs = 2000;   // 端口热插拔扫描周期
+        private readonly System.Timers.Timer _scanTimer = new System.Timers.Timer(PortScanIntervalMs);
         private string[] _lastPorts = Array.Empty<string>();
 
         public bool IsConnected => _port.IsOpen;
