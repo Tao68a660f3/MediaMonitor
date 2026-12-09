@@ -696,18 +696,26 @@ namespace MediaMonitor.Protocol.New.Service
         private void PublishMediaNow()
             => _media?.Publish(_smtc.CurrentTitle, _smtc.CurrentArtist, _smtc.CurrentAlbum);
 
-        private void OnMediaUpdated(GlobalSystemMediaTransportControlsSessionMediaProperties props)
+        private void OnMediaUpdated(MediaChange change)
         {
             if (!_wantConnect)
             {
                 return;                                       // 未启用新协议栈（Legacy 模式）：不重复解析歌词
             }
 
+            // 标签没变（Duration / Reload）时歌词内容必然相同，不重扫目录；
+            // 但 MEDIA 帧仍要重发：硬件靠它重新协商资源 —— 同内容命中 NOT_MODIFIED，
+            // 封面变了（同标签的另一份文件，如 FLAC/MP3 副本）就整份重传。
+            // 这是"标签/时长都相同、只有封面不同"唯一能让硬件刷新的通路。
+            if (change.Kind == MediaChangeKind.Metadata)
+            {
+                LoadLyricsForCurrent();
+            }
+
             // 不在这里 Abort：播放器会对同一首歌连发多个 MediaPropertiesChanged，
             // 每个事件都 Abort 会把正在传的歌词/封面打断，而 mock/ESP 对同曲目重复帧
             // 不一定重新请求，结果就是歌词停在旧内容。
             // 旧资源由“新的 REQUEST”在 ResourceSender.HandleRequest 里 Abort（§9.7 N-13）。
-            LoadLyricsForCurrent();
             PublishMediaNow();
 
             // TIMELINE 的调度优先级（2）高于 MEDIA（3）：同一瞬间入队会被调度器重排成

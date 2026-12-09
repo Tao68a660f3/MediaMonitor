@@ -76,15 +76,21 @@ namespace MediaMonitor.Core
 
             // 监听媒体更新（用 +=：OnMediaUpdated 是事件，与 NewProtocolStack 的订阅共存，
             // 构造顺序不再影响彼此 —— 过去用字段赋值，后构造的一方会静默覆盖前面的订阅）
-            _smtc.OnMediaUpdated += props =>
+            _smtc.OnMediaUpdated += change =>
             {
                 // 过渡期空属性事件不触发加载/发送，避免清空歌词和发出空元数据包（双保险）
-                if (string.IsNullOrWhiteSpace(props.Title))
+                if (string.IsNullOrWhiteSpace(change.Title))
                     return;
 
-                _lyricService.LoadAndParse(props.Title, props.Artist, props.AlbumTitle);
+                // 标签没变（Duration / Reload：不同版本、同标签的另一份文件、单曲循环）时
+                // 不必重扫歌词目录 —— 匹配器只看 Title/Artist/Album，结果必然与当前一致。
+                if (change.Kind == MediaChangeKind.Metadata)
+                {
+                    _lyricService.LoadAndParse(change.Title, change.Artist, change.Album);
+                }
+
                 Invalidate(); // 切歌强制清空账本
-                SendMetadata(props.Title, props.Artist, props.AlbumTitle);
+                SendMetadata(change.Title, change.Artist, change.Album);
 
                 // 切歌后立即发送一次同步包（重置硬件端时间轴）
                 var prog = _smtc.GetCurrentProgress();

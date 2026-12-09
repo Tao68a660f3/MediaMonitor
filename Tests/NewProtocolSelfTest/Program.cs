@@ -2226,6 +2226,137 @@ internal static class Program
         Check("R20 切会话后新事件正常应用", gate4.TryApply(next));
     }
 
+    /* ---------------- R23：曲目身份判定 ---------------- */
+    private static void TestTrackChangeDetector()
+    {
+        Console.WriteLine("R23 曲目身份判定（标签 + 时长 + 一次性加载证据）");
+
+        MediaObservation Obs(long ms, string title = "同一首歌", string artist = "同一歌手", string album = "同一专辑")
+            => new MediaObservation(title, artist, album, ms);
+        TimeSpan Pos(double s) => TimeSpan.FromSeconds(s);
+
+        long now = 10_000;
+        var d = new TrackChangeDetector(() => now);
+
+        Check("R23 首次属性 → Metadata", d.OnMedia(Obs(200_000), Pos(10)) == MediaChangeKind.Metadata);
+        now += 600;
+        Check("R23 同标签重复属性（无回绕）→ None", d.OnMedia(Obs(200_000), Pos(11)) == MediaChangeKind.None);
+        now += 600;
+        Check("R23 同标签但时长差 2s → Duration", d.OnMedia(Obs(202_000), Pos(12)) == MediaChangeKind.Duration);
+
+        // 属性事件先到、回绕后到
+        now = 20_000;
+        var d2 = new TrackChangeDetector(() => now);
+        d2.OnMedia(Obs(180_000), Pos(5));
+        now += 1000;
+        d2.OnTimeline(Pos(120), TimeSpan.FromSeconds(180), allowNotify: true);
+        now += 100;
+        Check("R23 同身份属性（无回绕）→ None", d2.OnMedia(Obs(180_000), Pos(120)) == MediaChangeKind.None);
+        now += 100;
+        Check("R23 属性后回绕 → Reload",
+            d2.OnTimeline(Pos(0.5), TimeSpan.FromSeconds(180), allowNotify: true) == MediaChangeKind.Reload);
+
+        // 回绕先到、属性后到
+        now = 30_000;
+        var d3 = new TrackChangeDetector(() => now);
+        d3.OnMedia(Obs(180_000), Pos(5));
+        now += 1000;
+        d3.OnTimeline(Pos(120), TimeSpan.FromSeconds(180), allowNotify: true);
+        now += 100;
+        Check("R23 回绕先到（无属性事件）→ None",
+            d3.OnTimeline(Pos(0.5), TimeSpan.FromSeconds(180), allowNotify: true) == MediaChangeKind.None);
+        now += 100;
+        Check("R23 回绕后属性 → Reload", d3.OnMedia(Obs(180_000), Pos(0.5)) == MediaChangeKind.Reload);
+
+        // 抖三抖：Reload 之后连发同身份属性事件
+        now = 40_000;
+        var d4 = new TrackChangeDetector(() => now);
+        d4.OnMedia(Obs(180_000), Pos(5));
+        now += 1000;
+        d4.OnTimeline(Pos(120), TimeSpan.FromSeconds(180), allowNotify: true);
+        now += 100;
+        d4.OnMedia(Obs(180_000), Pos(120));
+        now += 100;
+        bool first = d4.OnTimeline(Pos(0.5), TimeSpan.FromSeconds(180), allowNotify: true) == MediaChangeKind.Reload;
+
+        int extra = 0;
+        for (int i = 0; i < 5; i++)
+        {
+            now += 40;
+            if (d4.OnMedia(Obs(180_000), Pos(0.6 + (i * 0.05))) != MediaChangeKind.None)
+            {
+                extra++;
+            }
+        }
+
+        Check("R23 抖三抖：回绕只通知一次，后续同身份事件全部 None", first && (extra == 0));
+
+        // Metadata 之后紧跟的时长修正被合并，窗口过后仍能单独判定
+        now = 50_000;
+        var d5 = new TrackChangeDetector(() => now);
+        d5.OnMedia(Obs(200_000), Pos(5));
+        now += 300;
+        Check("R23 Metadata 后 300ms 的时长修正 → 被合并为 None",
+            d5.OnTimeline(Pos(0.5), TimeSpan.FromSeconds(202), allowNotify: true) == MediaChangeKind.None);
+        now += 600;
+        Check("R23 合并窗口过后的时长变化 → Duration",
+            d5.OnTimeline(Pos(1.0), TimeSpan.FromSeconds(204), allowNotify: true) == MediaChangeKind.Duration);
+
+        // 0 → 有效时长是"补全"，不是换曲
+        now = 60_000;
+        var d6 = new TrackChangeDetector(() => now);
+        d6.OnMedia(Obs(0), Pos(0));
+        now += 1000;
+        Check("R23 时长 0 → 有效：不算换曲", d6.OnMedia(Obs(180_000), Pos(1)) == MediaChangeKind.None);
+
+        // 标签变化优先于时长
+        now = 70_000;
+        var d7 = new TrackChangeDetector(() => now);
+        d7.OnMedia(Obs(180_000), Pos(1));
+        now += 1000;
+        Check("R23 标签变化 → Metadata（即使时长相同）",
+            d7.OnMedia(new MediaObservation("另一首", "同一歌手", "同一专辑", 180_000), Pos(1)) == MediaChangeKind.Metadata);
+
+        // Reset（手动切源 / 清场）后同标签同时长必须重新判 Metadata
+        now = 80_000;
+        var d8 = new TrackChangeDetector(() => now);
+        d8.OnMedia(Obs(180_000), Pos(1));
+        now += 1000;
+        d8.Reset();
+        Check("R23 Reset 后同标签同时长 → Metadata（换源不漏判）",
+            d8.OnMedia(Obs(180_000), Pos(1)) == MediaChangeKind.Metadata);
+
+        // 播放状态过渡也是"加载"证据
+        now = 90_000;
+        var d9 = new TrackChangeDetector(() => now);
+        d9.OnMedia(Obs(180_000), Pos(5));
+        now += 1000;
+        d9.OnPlaybackTransition(true);
+        now += 100;
+        Check("R23 Changing/Stopped→Playing 过渡 + 同身份属性 → Reload",
+            d9.OnMedia(Obs(180_000), Pos(0.5)) == MediaChangeKind.Reload);
+
+        // 用户 Seek 回开头（无属性事件）不触发
+        now = 100_000;
+        var d10 = new TrackChangeDetector(() => now);
+        d10.OnMedia(Obs(180_000), Pos(5));
+        now += 1000;
+        d10.OnTimeline(Pos(120), TimeSpan.FromSeconds(180), allowNotify: true);
+        now += 100;
+        Check("R23 用户 Seek 回开头（无属性事件）→ None",
+            d10.OnTimeline(Pos(0.5), TimeSpan.FromSeconds(180), allowNotify: true) == MediaChangeKind.None);
+
+        // Metadata 切歌后，同一次加载的后续属性事件（位置回绕已随 Metadata 消费）不再补发 Reload
+        now = 110_000;
+        var d11 = new TrackChangeDetector(() => now);
+        d11.OnMedia(Obs(180_000, "新歌", "新歌手", "新专辑"), Pos(120));   // Metadata（读到旧曲目位置）
+        now += 300;
+        bool second = d11.OnMedia(Obs(180_000, "新歌", "新歌手", "新专辑"), Pos(0.5)) == MediaChangeKind.None;
+        now += 600;
+        bool third = d11.OnMedia(Obs(180_000, "新歌", "新歌手", "新专辑"), Pos(1.1)) == MediaChangeKind.None;
+        Check("R23 Metadata 后同一次加载的重复属性事件不再补发 Reload", second && third);
+    }
+
     /// <summary>写一个两行的合法 LRC（R17 用）。</summary>
     private static void WriteLrcFile(string path, string first = "第一行", string second = "第二行")
         => File.WriteAllText(path, $"[00:00.00]{first}\n[00:01.00]{second}\n", new UTF8Encoding(false));
@@ -2322,6 +2453,8 @@ internal static class Program
         TestThumbnailState();
         Console.WriteLine();
         TestMediaUpdateGate();
+        Console.WriteLine();
+        TestTrackChangeDetector();
         Console.WriteLine();
         TestResourceNotModified();
 
