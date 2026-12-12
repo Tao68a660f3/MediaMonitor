@@ -1,4 +1,5 @@
 ﻿using System;
+using MediaMonitor.Tools;
 
 namespace MediaMonitor.Core
 {
@@ -46,6 +47,17 @@ namespace MediaMonitor.Core
         // === 歌词 ===
         /// <summary>歌词搜索目录（自己一份，与 Legacy 无关）</summary>
         public string LyricFolder { get; set; } = "";
+
+        // === 封面资源（规范 §11）===
+        /// <summary>
+        /// 封面在对端请求尺寸内的填充方式（输出尺寸**永远严格等于**请求的 W×H）：
+        /// <see cref="ArtworkFitMode.Fill"/> 等比填满 + 居中裁剪（默认，历史行为）；
+        /// <see cref="ArtworkFitMode.Fit"/> 等比适应 + 居中留边（PNG 留边透明 / JPEG·RGB565 留边黑）；
+        /// <see cref="ArtworkFitMode.Stretch"/> 直接拉伸到目标尺寸（会变形）。
+        /// <para><b>界面不提供入口</b>：写在 <c>config.new.json</c> 的 <c>ArtworkFit</c>，
+        /// **关程序改文件再启动**才生效（运行中手改会被界面保存覆盖）；未知枚举值只回退这一项到 <c>Fill</c>。</para>
+        /// </summary>
+        public ArtworkFitMode ArtworkFit { get; set; } = ArtworkFitMode.Fill;
 
         // === 静默项（UI 无入口，仅启动 / 切模式时注入）===
         /// <summary>发送队列每帧间隔(ms)，0 = 不节流</summary>

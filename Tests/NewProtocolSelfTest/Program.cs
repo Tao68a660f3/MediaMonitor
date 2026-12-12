@@ -385,7 +385,8 @@ internal static class Program
                 return new NpResourceData(Crc32Ieee.Compute(none), none, (byte)NpResFormat.None, 0, 0);
             }
 
-            NpResourceData? art = ArtworkResourceBuilder.Build(coverJpeg, w, h, fmt, q, out string? err);
+            NpResourceData? art = ArtworkResourceBuilder.Build(coverJpeg, w, h, fmt, q,
+                                                               ArtworkFitMode.Fill, out string? err);
             if (art == null)
             {
                 Console.WriteLine($"[demo] 封面构造失败：{err}");
@@ -1180,7 +1181,8 @@ internal static class Program
         Console.WriteLine("R13 无封面 → 空资源 FORMAT=0x00（不是 NOT_READY）");
 
         // (a) 构造器：SMTC 没有缩略图 → 空资源，而不是 null（null 会被上层当成 NOT_READY 回给对端）
-        NpResourceData? none = ArtworkResourceBuilder.Build(null, 240, 240, NpResFormat.Jpeg, 0, out _);
+        NpResourceData? none = ArtworkResourceBuilder.Build(null, 240, 240, NpResFormat.Jpeg, 0,
+                                                           ArtworkFitMode.Fill, out _);
         Check("R13 Build(null) 返回空资源而非 null", none != null);
         Check("R13 空资源：FORMAT=NONE(0x00)、DATA 为空、W/H=0",
               (none != null) && (none.Format == (byte)NpResFormat.None) && (none.Data.Length == 0) &&
@@ -1193,7 +1195,7 @@ internal static class Program
         scheduler.Start();
         using var session = new SessionManager(scheduler);
         var sender = new ResourceSender(session, (type, w, h, fmt, q) =>
-            ArtworkResourceBuilder.Build(null, w, h, fmt, q, out _));
+            ArtworkResourceBuilder.Build(null, w, h, fmt, q, ArtworkFitMode.Fill, out _));
 
         byte[] reqPay = new byte[8];
         NpWriter.WriteU16(reqPay, 240);
@@ -2273,6 +2275,158 @@ internal static class Program
 
 
 
+    /* ---------------- R24：封面填充方式（ArtworkFitMode + 留边颜色） ---------------- */
+
+    private static void TestArtworkFit()
+    {
+        Console.WriteLine("R24 封面填充方式（Fill / Fit / Stretch + 留边颜色）");
+
+        // 4×2 纯白 → 2×4：Fit 缩到 2×1（scale=min(0.5,2)=0.5 → scaledH=max(1,round(1))=1），
+        // offsetY=(4-1)/2=1 → 第 1 行是图，第 0/2/3 行是留边（几何位置确定，便于断言）。
+        byte[] white = MakePatternPng(4, 2, 4, Colors.White, Colors.White);
+
+        foreach (ArtworkFitMode mode in new[] { ArtworkFitMode.Fill, ArtworkFitMode.Fit, ArtworkFitMode.Stretch })
+        {
+            ArtworkImage? jpeg = ArtworkProcessor.ProcessToJpeg(white, 2, 4, 85, mode);
+            ArtworkImage? png = ArtworkProcessor.ProcessToPng(white, 2, 4, mode);
+            ArtworkImage? rgb = ArtworkProcessor.ProcessToRgb565(white, 2, 4, mode);
+
+            Check($"R24 {mode}：三种格式输出都严格 2×4",
+                  (jpeg?.Width == 2) && (jpeg?.Height == 4) &&
+                  (png?.Width == 2) && (png?.Height == 4) &&
+                  (rgb?.Width == 2) && (rgb?.Height == 4));
+        }
+
+        // Fit + RGB565：没有 alpha 通道 → 留边是不透明黑 0x0000
+        ArtworkImage? fitRgb = ArtworkProcessor.ProcessToRgb565(white, 2, 4, ArtworkFitMode.Fit);
+        Check("R24 Fit+RGB565 第 0 行留边 = 0x0000", IsRgb565Row(fitRgb, 0, 2, 0x0000));
+        Check("R24 Fit+RGB565 第 1 行图像 = 0xFFFF", IsRgb565Row(fitRgb, 1, 2, 0xFFFF));
+        Check("R24 Fit+RGB565 第 3 行留边 = 0x0000", IsRgb565Row(fitRgb, 3, 2, 0x0000));
+
+        // Fit + PNG：唯一带 alpha 的格式 → 留边全透明
+        ArtworkImage? fitPng = ArtworkProcessor.ProcessToPng(white, 2, 4, ArtworkFitMode.Fit);
+        byte[] pngPixels = DecodeBgra32(fitPng?.Data, 2, 4);
+        Check("R24 Fit+PNG 留边透明（A=0）", (pngPixels.Length == 32) && (pngPixels[3] == 0));
+        Check("R24 Fit+PNG 图像行不透明（A=255）",
+              (pngPixels.Length == 32) && (pngPixels[((1 * 2) + 0) * 4 + 3] == 0xFF));
+
+        // Fit + JPEG：无 alpha → 留边为黑
+        ArtworkImage? fitJpeg = ArtworkProcessor.ProcessToJpeg(white, 2, 4, 85, ArtworkFitMode.Fit);
+        byte[] jpegPixels = DecodeBgra32(fitJpeg?.Data, 2, 4);
+        Check("R24 Fit+JPEG 留边为黑（BGR 都 < 40）",
+              (jpegPixels.Length == 32) &&
+              (jpegPixels[0] < 40) && (jpegPixels[1] < 40) && (jpegPixels[2] < 40));
+        Check("R24 Fit+JPEG 图像行为白（灰度 > 200）",
+              (jpegPixels.Length == 32) &&
+              (jpegPixels[((1 * 2) + 0) * 4 + 0] > 200) && (jpegPixels[((1 * 2) + 0) * 4 + 1] > 200));
+
+        // Stretch：同一组源/目标不应有留边（4 行全是白）
+        ArtworkImage? stretchRgb = ArtworkProcessor.ProcessToRgb565(white, 2, 4, ArtworkFitMode.Stretch);
+        bool noBars = true;
+        for (int row = 0; row < 4; row++)
+        {
+            noBars &= IsRgb565Row(stretchRgb, row, 2, 0xFFFF);
+        }
+        Check("R24 Stretch 无留边（4 行都是白）", noBars);
+
+        // Fill vs Stretch：8×2（左侧 6 列红 / 右侧 2 列蓝）→ 2×1
+        //   Fill   : scale=max(2/8,1/2)=0.5 → 4×1，居中裁 x=1..2 → 两列都来自左半（红）
+        //   Stretch: 8→2 横向压缩 → 左列红、右列（红红蓝蓝平均）明显带蓝
+        byte[] halves = MakePatternPng(8, 2, 6, Colors.Red, Colors.Blue);
+        ArtworkImage? fillRgb = ArtworkProcessor.ProcessToRgb565(halves, 2, 1, ArtworkFitMode.Fill);
+        ArtworkImage? stretchHalves = ArtworkProcessor.ProcessToRgb565(halves, 2, 1, ArtworkFitMode.Stretch);
+
+        Check("R24 Fill 裁掉两侧 → 两列都是红（B 分量接近 0）",
+              (Rgb565Blue(fillRgb, 0, 0) < 8) && (Rgb565Blue(fillRgb, 1, 0) < 8) &&
+              (Rgb565Red(fillRgb, 0, 0) > 20));
+        Check("R24 Stretch 横向压缩 → 右列混入蓝（B 分量明显 > 0）",
+              (Rgb565Blue(stretchHalves, 0, 0) < 8) && (Rgb565Blue(stretchHalves, 1, 0) > 8));
+    }
+
+    /// <summary>合成任意尺寸的两色 PNG：<paramref name="splitX"/> 左侧 <paramref name="left"/>、右侧 <paramref name="right"/>。</summary>
+    private static byte[] MakePatternPng(int w, int h, int splitX, Color left, Color right)
+    {
+        var visual = new DrawingVisual();
+        using (DrawingContext dc = visual.RenderOpen())
+        {
+            dc.DrawRectangle(new SolidColorBrush(left), null, new Rect(0, 0, splitX, h));
+            dc.DrawRectangle(new SolidColorBrush(right), null, new Rect(splitX, 0, w - splitX, h));
+        }
+
+        var rtb = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(visual);
+
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(rtb));
+
+        using var ms = new MemoryStream();
+        enc.Save(ms);
+        return ms.ToArray();
+    }
+
+    /// <summary>把编码后的图（PNG/JPEG 自适应）解码成 Bgra32 像素；尺寸不符或解码失败返回空数组。</summary>
+    private static byte[] DecodeBgra32(byte[]? encoded, int expectedW, int expectedH)
+    {
+        if ((encoded == null) || (encoded.Length == 0))
+        {
+            return Array.Empty<byte>();
+        }
+
+        try
+        {
+            using var ms = new MemoryStream(encoded, writable: false);
+            var frame = BitmapFrame.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+            var conv = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+            conv.Freeze();
+
+            if ((conv.PixelWidth != expectedW) || (conv.PixelHeight != expectedH))
+            {
+                return Array.Empty<byte>();
+            }
+
+            byte[] buffer = new byte[expectedW * 4 * expectedH];
+            conv.CopyPixels(buffer, expectedW * 4, 0);
+            return buffer;
+        }
+        catch
+        {
+            return Array.Empty<byte>();
+        }
+    }
+
+    /// <summary>读 RGB565 像素（低字节在前）。</summary>
+    private static ushort Rgb565At(ArtworkImage? img, int x, int y)
+    {
+        if (img == null)
+        {
+            return 0xFFFF;
+        }
+
+        int offset = ((y * img.Width) + x) * 2;
+        return (ushort)(img.Data[offset] | (img.Data[offset + 1] << 8));
+    }
+
+    private static int Rgb565Red(ArtworkImage? img, int x, int y) => (Rgb565At(img, x, y) >> 11) & 0x1F;
+
+    private static int Rgb565Blue(ArtworkImage? img, int x, int y) => Rgb565At(img, x, y) & 0x1F;
+
+    private static bool IsRgb565Row(ArtworkImage? img, int row, int width, ushort expected)
+    {
+        if (img == null)
+        {
+            return false;
+        }
+
+        for (int x = 0; x < width; x++)
+        {
+            if (Rgb565At(img, x, row) != expected)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// <summary>写一个两行的合法 LRC（R17 用）。</summary>
     private static void WriteLrcFile(string path, string first = "第一行", string second = "第二行")
         => File.WriteAllText(path, $"[00:00.00]{first}\n[00:01.00]{second}\n", new UTF8Encoding(false));
@@ -2371,6 +2525,8 @@ internal static class Program
         TestMediaUpdateGate();
         Console.WriteLine();
         TestTrackChangeDetector();
+        Console.WriteLine();
+        TestArtworkFit();
         Console.WriteLine();
         TestResourceNotModified();
 

@@ -799,7 +799,8 @@ namespace MediaMonitor.Protocol.New.Service
                 return null;                                  // NOT_READY：SMTC 还没读完封面，对端换新 REQUEST_ID 重试
             }
 
-            NpResourceData? art = ArtworkResourceBuilder.Build(thumbnail, width, height, format, quality, out string? err);
+            NpResourceData? art = ArtworkResourceBuilder.Build(thumbnail, width, height, format, quality,
+                                                               _cfg.ArtworkFit, out string? err);
             if (art == null)
             {
                 Emit(NpLogLevel.Error, $"封面构造失败：{err}");

@@ -53,7 +53,7 @@
 
 ## 🖼️ 封面支持（面向新协议；与 legacy 的 0xAA/0xAB 无关）
 - [x] **抓取与缓存**：`SmtcService.CurrentThumbnail` / `OnThumbnailUpdated`（SHA256 内容去重 + 切歌/切会话时丢弃过期结果）。
-- [x] **压缩到指定分辨率**：`Tools/ArtworkProcessor.ProcessToJpeg/ProcessToPng/ProcessToRgb565`（等比填满 + 居中裁剪，输出尺寸严格等于目标，不引入新依赖）。
+- [x] **压缩到指定分辨率**：`Tools/ArtworkProcessor.ProcessToJpeg/ProcessToPng/ProcessToRgb565`（输出尺寸严格等于目标；框内填充方式由 `ArtworkFitMode` 决定：`Fill` 等比填满+居中裁剪（默认）/ `Fit` 等比适应+居中留边（PNG 留边透明、JPEG·RGB565 留边黑）/ `Stretch` 拉伸变形；新协议读 `config.new.json` 的 `ArtworkFit`，不引入新依赖）。
 - [x] **验证手段**：主界面「Show Artwork」按钮按需弹窗看 600×600 压缩结果（`UI/ArtworkPreviewWindow`）。
 - [x] **下发**：新协议 V1.2 的 `ALBUMCOVER` 资源下发已接线（尺寸/格式由对端 `REQUEST` 决定；无封面回 `FORMAT=NONE` 空资源；未就绪回 `ACK(NOT_READY)`；相同 SHA64 回 `ACK(NOT_MODIFIED)`）。
 

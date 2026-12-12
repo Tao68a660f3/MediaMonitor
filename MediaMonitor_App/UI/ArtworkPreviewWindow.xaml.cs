@@ -36,7 +36,11 @@ namespace MediaMonitor
             bool hasSrcSize = ArtworkProcessor.TryGetPixelSize(raw, out int srcW, out int srcH);
             string srcSize = hasSrcSize ? $"{srcW}×{srcH}" : "未知";
 
-            var processed = ArtworkProcessor.ProcessToJpeg(raw, PreviewSize, PreviewSize);
+            // 预览要和"实发"一致：填充方式取新协议配置（config.new.json 的 ArtworkFit，默认 Fill）
+            ArtworkFitMode fit = App.NewConfigSvc?.Current?.ArtworkFit ?? ArtworkFitMode.Fill;
+
+            var processed = ArtworkProcessor.ProcessToJpeg(raw, PreviewSize, PreviewSize,
+                                                           ArtworkProcessor.DefaultQuality, fit);
             if (processed == null)
             {
                 TxtArtworkInfo.Text = $"封面已抓到 {raw.Length / 1024.0:F1} KB / {srcSize}，但解码或缩放失败（原因见 VS 输出窗口）";
@@ -52,7 +56,7 @@ namespace MediaMonitor
             TxtArtworkInfo.Text =
                 $"原始  : {srcSize} / {raw.Length / 1024.0:F1} KB\n" +
                 $"压缩后: {processed.Width}×{processed.Height} JPEG q{ArtworkProcessor.DefaultQuality} / " +
-                $"{processed.Data.Length / 1024.0:F1} KB ({ratio:F0}%) {upscaleNote}";
+                $"{processed.Data.Length / 1024.0:F1} KB ({ratio:F0}%) 填充={fit} {upscaleNote}";
         }
 
         /// <summary>把内存里的图片字节变成可显示的位图（OnLoad 立即解码 → 可安全释放流）</summary>

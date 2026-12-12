@@ -11,13 +11,15 @@ namespace MediaMonitor.Protocol.New.Service
     /// 封面资源构造（规范 §11）：严格按**对端请求**的 W/H/FORMAT/QUALITY 产出。
     ///
     /// * **无封面** → 返回 `FORMAT=NONE`、`TOTAL_SIZE=0` 的**空资源**（正常响应，不是 NOT_READY）；
-    /// * 尺寸严格等于请求值（<see cref="ArtworkProcessor"/> 等比填满 + 居中裁剪，不拉伸变形）；
+    /// * 尺寸严格等于请求值；框内怎么填由 <paramref name="fit"/> 决定（默认
+    ///   <see cref="ArtworkFitMode.Fill"/> = 等比填满 + 居中裁剪，见 <see cref="ArtworkProcessor"/>）；
     /// * `FORMAT` 不支持 / 重编码失败 → 返回 null（上层回 `ACK(REJECTED)`）。
     /// </summary>
     public static class ArtworkResourceBuilder
     {
         public static NpResourceData? Build(byte[]? smtcThumbnail, ushort width, ushort height,
-                                            NpResFormat format, byte quality, out string? error)
+                                            NpResFormat format, byte quality, ArtworkFitMode fit,
+                                            out string? error)
         {
             error = null;
 
@@ -43,9 +45,9 @@ namespace MediaMonitor.Protocol.New.Service
 
             ArtworkImage? img = format switch
             {
-                NpResFormat.Jpeg => ArtworkProcessor.ProcessToJpeg(smtcThumbnail, width, height, q),
-                NpResFormat.Png => ArtworkProcessor.ProcessToPng(smtcThumbnail, width, height),
-                _ => ArtworkProcessor.ProcessToRgb565(smtcThumbnail, width, height)
+                NpResFormat.Jpeg => ArtworkProcessor.ProcessToJpeg(smtcThumbnail, width, height, q, fit),
+                NpResFormat.Png => ArtworkProcessor.ProcessToPng(smtcThumbnail, width, height, fit),
+                _ => ArtworkProcessor.ProcessToRgb565(smtcThumbnail, width, height, fit)
             };
 
             if (img == null)

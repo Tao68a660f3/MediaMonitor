@@ -169,6 +169,7 @@ python mock_esp32_stm32.py --ip 127.0.0.1 --port 8080    # 同机调试：上位
 * **协议模式本身不落盘**（启动默认 New）；
 * 规范与实施计划：`RLCCProject/Q_Series/Protocol/protocolDesign_1.2.md`、`protocolImplementation.md`；
 * 实现要点与实测基线见 [technical.md](technical.md) 第 9 节。
+* 封面的框内填充方式是新协议的一个**静默配置项**：`config.new.json` 的 `ArtworkFit`（`Fill` 等比填满+居中裁剪（默认）/ `Fit` 等比适应+居中留边 / `Stretch` 拉伸变形）。输出尺寸永远严格等于对端请求的 W×H；留边颜色跟格式走——PNG 透明，JPEG / RGB565 黑。界面不提供入口，**关程序改文件再启动**才生效。
 
 ### 连接状态的判定（重要）
 
