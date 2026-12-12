@@ -224,7 +224,7 @@ namespace MediaMonitor.Core
 
                 // 同一个 AUMID 的会话对象重建（播放器切歌常见）：媒体源没变，
                 // 屏幕上的歌词账本仍然有效，不能因为对象身份变了就整屏重发。
-                // 如果确实是新曲目，ApplyMedia 的 trackChanged=True 会触发 OnMediaUpdated，
+                // 如果确实是新曲目，ApplyMedia 判定出 kind != None 会触发 OnMediaUpdated，
                 // 由那里负责 LoadAndParse + Invalidate。
                 if (!sameSource)
                 {

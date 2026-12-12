@@ -124,9 +124,9 @@ namespace MediaMonitor.Services
         /// <summary>
         /// 当前曲目发生变化（换曲）。
         ///
-        /// <para>判定不只比较 Title/Artist/Album：三项标签完全相同、但时长变化（不同版本/转码）
-        /// 或"播放器重新加载了一次曲目"（同标签的另一份文件，封面可能不同）也算换曲。
-        /// 判定规则见 <see cref="TrackChangeDetector"/>。</para>
+        /// <para>判定只比较 SMTC 明确给出的值：三项标签变化 → <see cref="MediaChangeKind.Metadata"/>；
+        /// 标签相同、但两边有效时长不同（不同版本 / 不同转码）→ <see cref="MediaChangeKind.Duration"/>。
+        /// 规则见 <see cref="TrackChangeDetector"/>。</para>
         ///
         /// <para>同曲目内部的元数据刷新、播放器切歌时连发的多个 MediaPropertiesChanged
         /// 不会重复触发（避免每次重扫歌词目录、重发 MEDIA/时间轴）；
@@ -261,15 +261,13 @@ namespace MediaMonitor.Services
                             }
 
                             migratedTo = replacement;
-                            System.Diagnostics.Debug.WriteLine(
-                                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 会话对象重建，同 AUMID 平滑迁移");
+                            Trace("会话对象重建，同 AUMID 平滑迁移");
                         }
                         else
                         {
                             // 没有同 AUMID 的替代会话 → 播放器真的退出了
                             notifyCleared = DetachCurrentSessionLocked(notify: true);
-                            System.Diagnostics.Debug.WriteLine(
-                                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 当前会话消失 → 清场");
+                            Trace("当前会话消失 → 清场");
                         }
                     }
                 }
@@ -436,8 +434,7 @@ namespace MediaMonitor.Services
             }
 
             UnbindSession(session);
-            System.Diagnostics.Debug.WriteLine(
-                $"[切歌] {DateTime.Now:HH:mm:ss.fff} 解绑会话（播放器退出/换源）");
+            Trace("解绑会话（播放器退出/换源）");
 
             // 丢弃会话：让旧会话所有在途的媒体读取全部失效
             _mediaGate.InvalidateAll();
@@ -591,8 +588,7 @@ namespace MediaMonitor.Services
         /// </summary>
         public void SelectSession(GlobalSystemMediaTransportControlsSession? session)
         {
-            System.Diagnostics.Debug.WriteLine(
-                $"[切歌] {DateTime.Now:HH:mm:ss.fff} SelectSession({(session == null ? "null" : session.SourceAppUserModelId)})");
+            Trace($"SelectSession({(session == null ? "null" : session.SourceAppUserModelId)})");
 
             bool notifyCleared = false;
             bool bound = false;
@@ -736,6 +732,10 @@ namespace MediaMonitor.Services
         /// <summary>曲目时长统一取 EndTime - StartTime；负值（异常源）按 0 处理。</summary>
         private static TimeSpan ClampDuration(TimeSpan duration)
             => (duration < TimeSpan.Zero) ? TimeSpan.Zero : duration;
+
+        /// <summary>换曲诊断日志（VS 输出窗口筛 <c>[切歌]</c>）；只在 Debug 构建输出。</summary>
+        private static void Trace(string message)
+            => System.Diagnostics.Debug.WriteLine($"[切歌] {DateTime.Now:HH:mm:ss.fff} {message}");
 
         private void Session_TimelinePropertiesChanged(
             GlobalSystemMediaTransportControlsSession sender, TimelinePropertiesChangedEventArgs args)
@@ -908,8 +908,7 @@ namespace MediaMonitor.Services
                         // 空属性 ≠ 媒体身份消失：播放器切歌过渡、暂时读不到元数据都会经过这里。
                         // 保留最后有效状态（标题/时长/封面/进度），等下一次属性事件；
                         // 真正的清场只由"会话从 GetSessions() 消失"驱动。
-                        System.Diagnostics.Debug.WriteLine(
-                            $"[切歌] {DateTime.Now:HH:mm:ss.fff} 属性暂时为空（seq={seq}，读取{(readOk ? "成功" : "失败")}），保留最后有效状态");
+                        Trace($"属性暂时为空（seq={seq}，读取{(readOk ? "成功" : "失败")}），保留最后有效状态");
                     }
                     return;
                 }
@@ -935,11 +934,8 @@ namespace MediaMonitor.Services
                 {
                     return;
                 }
-                if (!_mediaGate.TryApply(seq))
-                {
-                    return;                       // 已有更新的事件应用过，或序号过期
-                }
 
+                // 兜底：本次时间轴读取失败时用缓存（缓存只属于当前会话，切会话/清场时已清）
                 if (_lastTimeline is { } cached)
                 {
                     timelineDuration = ClampDuration(cached.EndTime - cached.StartTime);
@@ -978,9 +974,9 @@ namespace MediaMonitor.Services
                 {
                     return;
                 }
-                if (!_mediaGate.IsLatest(seq))
+                if (!_mediaGate.TryApply(seq))
                 {
-                    return;                       // 读取时间轴期间已有更新的属性事件/清场应用过：本次结果作废
+                    return;                       // 已有更新的事件应用过（或序号过期）：本次结果作废
                 }
 
                 previousTitle = CurrentTitle ?? "";
@@ -1003,8 +999,7 @@ namespace MediaMonitor.Services
 
             if (kind != MediaChangeKind.None)
             {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[切歌] {DateTime.Now:HH:mm:ss.fff} SMTC 通知 {kind}: '{previousTitle}' → '{title}'，dur={timelineDuration.TotalMilliseconds:F0}ms");
+                Trace($"SMTC 通知 {kind}: '{previousTitle}' → '{title}'，dur={timelineDuration.TotalMilliseconds:F0}ms");
 
                 var change = new MediaChange(title, artist, album, timelineDuration, kind);
                 SafeInvoke(() => OnMediaUpdated?.Invoke(change));
@@ -1024,8 +1019,7 @@ namespace MediaMonitor.Services
                     return;                       // 期间已有更新事件应用，不能清掉新内容
                 }
 
-                System.Diagnostics.Debug.WriteLine(
-                    $"[切歌] {DateTime.Now:HH:mm:ss.fff} ClearMedia throughSeq={throughSeq} notify={notify}");
+                Trace($"ClearMedia throughSeq={throughSeq} notify={notify}");
 
                 CurrentTitle = null;
                 CurrentArtist = null;
