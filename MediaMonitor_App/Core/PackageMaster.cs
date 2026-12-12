@@ -63,7 +63,7 @@ namespace MediaMonitor.Core
         private readonly List<double> _wallIntervalSamples = new List<double>();
 
         // --- 逻辑帧间隔(ms) ---
-        private const int _frameInterval = 10;
+        private const int _frameInterval = MediaTiming.PollIntervalMs;
 
         public PackageConfig Config { get; private set; } = new PackageConfig();
         private CancellationTokenSource? _loopCts;
@@ -76,21 +76,36 @@ namespace MediaMonitor.Core
 
             // 监听媒体更新（用 +=：OnMediaUpdated 是事件，与 NewProtocolStack 的订阅共存，
             // 构造顺序不再影响彼此 —— 过去用字段赋值，后构造的一方会静默覆盖前面的订阅）
-            _smtc.OnMediaUpdated += props =>
+            _smtc.OnMediaUpdated += change =>
             {
                 // 过渡期空属性事件不触发加载/发送，避免清空歌词和发出空元数据包（双保险）
-                if (string.IsNullOrWhiteSpace(props.Title))
+                if (string.IsNullOrWhiteSpace(change.Title))
                     return;
 
-                _lyricService.LoadAndParse(props.Title, props.Artist, props.AlbumTitle);
+                Trace($"OnMediaUpdated kind={change.Kind} title='{change.Title}' " +
+                      $"dur={change.Duration.TotalMilliseconds:F0}ms generation={_lyricService.Generation}");
+
+                // 标签没变（Duration：不同版本/转码）时不必重扫歌词目录 ——
+                // 匹配器只看 Title/Artist/Album，结果必然与当前一致。
+                // 但仍要 Invalidate + 整屏重发：硬件屏幕是几行滚动缓冲区，
+                // 切歌后不保证当前视野的几行还在屏上。
+                if (change.Kind == MediaChangeKind.Metadata)
+                {
+                    _lyricService.LoadAndParse(change.Title, change.Artist, change.Album);
+                    Trace($"LoadAndParse 完成 generation={_lyricService.Generation} lines={_lyricService.Lines.Count}");
+                }
+
                 Invalidate(); // 切歌强制清空账本
-                SendMetadata(props.Title, props.Artist, props.AlbumTitle);
+                Trace("OnMediaUpdated → Invalidate（清账本）");
+
+                SendMetadata(change.Title, change.Artist, change.Album);
 
                 // 切歌后立即发送一次同步包（重置硬件端时间轴）
                 var prog = _smtc.GetCurrentProgress();
                 if (prog != null)
                 {
                     SendSyncPacket(prog.Position.TotalMilliseconds);
+                    Trace($"OnMediaUpdated → 立即 0x11 pos={prog.Position.TotalMilliseconds:F0}");
                     _lastSeenPositionMs = prog.Position.TotalMilliseconds;
                     _lastSyncTimeMs = Environment.TickCount64;
                 }
@@ -114,6 +129,7 @@ namespace MediaMonitor.Core
                 if (prog != null)
                 {
                     SendSyncPacket(prog.Position.TotalMilliseconds);
+                    Trace($"PlaybackChanged → 0x11 pos={prog.Position.TotalMilliseconds:F0} status={status}");
 
                     // 重置 Seek 基线，防止 Play 瞬间被误判为 Seek 又补一包
                     _lastSeenPositionMs = prog.Position.TotalMilliseconds;
@@ -127,6 +143,7 @@ namespace MediaMonitor.Core
             // 按约定不向硬件下发任何清场/停止包，硬件保留最后一帧画面。
             _smtc.MediaCleared += () =>
             {
+                Trace("MediaCleared：清上位机状态（不向硬件发清场包）");
                 _isPlaying = false;
                 _lastSession = null;
                 _lastSeenPositionMs = -1;
@@ -142,6 +159,10 @@ namespace MediaMonitor.Core
             };
         }
 
+        /// <summary>切歌诊断日志（VS 输出窗口筛 <c>[切歌]</c>）；只在 Debug 构建输出。</summary>
+        private static void Trace(string message)
+            => System.Diagnostics.Debug.WriteLine($"[切歌] {DateTime.Now:HH:mm:ss.fff} {message}");
+
         public void Invalidate()
         {
             lock (_syncLock)
@@ -154,6 +175,7 @@ namespace MediaMonitor.Core
         public void UpdateConfig(PackageConfig cfg)
         {
             Config = cfg;
+            Trace("UpdateConfig → Invalidate");
             Invalidate();
         }
 
@@ -194,6 +216,7 @@ namespace MediaMonitor.Core
             if (!ReferenceEquals(session, _lastSession))
             {
                 bool sameSource = SameSource(session, _lastSession);
+                Trace($"会话变化 sameSource={sameSource} → 重置基线{(sameSource ? "" : " + Invalidate")}");
 
                 _lastSession = session;
                 _lastSeenPositionMs = cur;
@@ -201,7 +224,7 @@ namespace MediaMonitor.Core
 
                 // 同一个 AUMID 的会话对象重建（播放器切歌常见）：媒体源没变，
                 // 屏幕上的歌词账本仍然有效，不能因为对象身份变了就整屏重发。
-                // 如果确实是新曲目，ApplyMedia 的 trackChanged=True 会触发 OnMediaUpdated，
+                // 如果确实是新曲目，ApplyMedia 判定出 kind != None 会触发 OnMediaUpdated，
                 // 由那里负责 LoadAndParse + Invalidate。
                 if (!sameSource)
                 {
@@ -224,6 +247,7 @@ namespace MediaMonitor.Core
             // ② 歌词代际检测：Lyrics 被原子替换（切歌/换歌）时强制作废旧帧账本并重发当前行
             if (_lyricService.Generation != _lastLrcGeneration)
             {
+                Trace($"Generation 变化 {_lastLrcGeneration} → {_lyricService.Generation} → Invalidate");
                 _lastLrcGeneration = _lyricService.Generation;
                 Invalidate();
             }
@@ -238,12 +262,21 @@ namespace MediaMonitor.Core
             if (!_transport.IsConnected)
                 return;
 
+            // 属性读取/应用期间不要补同步包：OnMediaUpdated 会立即发一次 0x11，
+            // 否则这里会和它并发出两条（日志里 27.275 / 27.276 就是这种情况）。
+            if (_smtc.MediaUpdatePending)
+                return;
+
             // 1. 同步包发送：基于真实时间戳调度 + Seek/切歌即时补发
             long nowMs = Environment.TickCount64;
 
-            // --- Seek 检测：当前位置比上一帧跳变超过 1.5s（支持正跳、回跳及切歌大跳变）---
+            // --- Seek 检测：当前位置比上一帧跳变超过阈值（支持正跳、回跳及切歌大跳变）---
             bool isSeek = _lastSeenPositionMs >= 0 &&
-                          Math.Abs(cur - _lastSeenPositionMs) > 1500;
+                          Math.Abs(cur - _lastSeenPositionMs) > MediaTiming.SeekThresholdMs;
+            if (isSeek)
+            {
+                Trace($"Seek/跳变 {_lastSeenPositionMs:F0} → {cur:F0}");
+            }
             _lastSeenPositionMs = cur;
 
             if (isSeek ||
@@ -370,11 +403,16 @@ namespace MediaMonitor.Core
                             : targetSlots.ToList();
             }
 
+            Trace($"HandleOutput cIdx={cIdx} forceRefresh={forceRefresh} " +
+                  $"incremental={Config.IsIncremental} toNotify={toNotify.Count} target={targetSlots.Count}");
+
             // --- 执行发送 ---
             foreach (var slot in toNotify)
             {
                 if (!dataToSync.TryGetValue(slot, out var pack))
                     continue;
+
+                Trace($"  发送 {slot}");
 
                 if (Config.IsAdvancedMode)
                 {
@@ -430,6 +468,7 @@ namespace MediaMonitor.Core
             double newTotalSeconds = info.Duration.TotalSeconds;
             if (Math.Abs(newTotalSeconds - _totalSeconds) >= 1.0)
             {
+                Trace($"总时长变化 {_totalSeconds:F1}s → {newTotalSeconds:F1}s");
                 InvalidateLedgerIfLastLineEndTimeChanged();
             }
             _totalSeconds = newTotalSeconds;
@@ -472,7 +511,12 @@ namespace MediaMonitor.Core
 
             if (sent)
             {
+                Trace("末行 0x15 已发送且总时长变化 → Invalidate（整屏重发）");
                 Invalidate();                   // 清账本 + _lastProcessedCIdx=-2，整屏重发
+            }
+            else
+            {
+                Trace("末行 0x15 未发送，不重发");
             }
         }
 
@@ -504,10 +548,13 @@ namespace MediaMonitor.Core
             // 构造并发送同步包（单位：毫秒，直接透传不再转换）
             var p = PackageBuilder.BuildSync(_isPlaying, safeMs, (uint)(_totalSeconds * 1000));
             _transport.Send(p);
+            Trace($"0x11 pos={safeMs} playing={_isPlaying} total={_totalSeconds:F1}s");
         }
 
         public void SendMetadata(string title, string artist, string album)
         {
+            Trace($"0x10 元数据 '{title}' / '{artist}' / '{album}'");
+
             if (Config.IsAdvancedMode)
             {
                 byte[] p = PackageBuilder.BuildMetadata(title, artist, album);

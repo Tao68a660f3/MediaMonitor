@@ -2226,6 +2226,53 @@ internal static class Program
         Check("R20 切会话后新事件正常应用", gate4.TryApply(next));
     }
 
+    /* ---------------- R23：曲目身份判定（标签 + 有效时长） ---------------- */
+    private static void TestTrackChangeDetector()
+    {
+        Console.WriteLine("R23 曲目身份判定（标签 + 有效时长）");
+
+        MediaObservation Obs(long ms, string title = "同一首歌", string artist = "同一歌手", string album = "同一专辑")
+            => new MediaObservation(title, artist, album, ms);
+
+        var d = new TrackChangeDetector();
+
+        Check("R23 首次属性 → Metadata", d.OnMedia(Obs(200_000)) == MediaChangeKind.Metadata);
+        Check("R23 同标签同 duration（重复属性）→ None", d.OnMedia(Obs(200_000)) == MediaChangeKind.None);
+        Check("R23 标签相同、时长差 2s → Duration", d.OnMedia(Obs(202_000)) == MediaChangeKind.Duration);
+        Check("R23 Duration 之后同标签同 duration → None", d.OnMedia(Obs(202_000)) == MediaChangeKind.None);
+        Check("R23 标签变化（时长相同）→ Metadata",
+            d.OnMedia(new MediaObservation("另一首", "同一歌手", "同一专辑", 202_000)) == MediaChangeKind.Metadata);
+
+        // 时长按"有效值"比较：0 只表示这次没读到
+        var d2 = new TrackChangeDetector();
+        Check("R23 首次属性（时长未知）→ Metadata", d2.OnMedia(Obs(0)) == MediaChangeKind.Metadata);
+        Check("R23 0 → 有效时长：只更新，不通知", d2.OnMedia(Obs(180_000)) == MediaChangeKind.None);
+        Check("R23 有效 → 0：不通知，保留旧值", d2.OnMedia(Obs(0)) == MediaChangeKind.None);
+        Check("R23 恢复同一有效时长：不通知", d2.OnMedia(Obs(180_000)) == MediaChangeKind.None);
+
+        // 一次属性事件里标签和时长同时变：只发 Metadata（标签优先）
+        var d3 = new TrackChangeDetector();
+        d3.OnMedia(Obs(200_000));
+        Check("R23 标签+时长同时变 → 只发 Metadata",
+            d3.OnMedia(new MediaObservation("新歌", "新歌手", "新专辑", 240_000)) == MediaChangeKind.Metadata);
+        Check("R23 之后同标签同 duration → None",
+            d3.OnMedia(new MediaObservation("新歌", "新歌手", "新专辑", 240_000)) == MediaChangeKind.None);
+
+        // 时长差小于阈值不算换曲
+        var d4 = new TrackChangeDetector();
+        d4.OnMedia(Obs(200_000));
+        Check("R23 时长差 500ms → None", d4.OnMedia(Obs(200_500)) == MediaChangeKind.None);
+
+        // Reset（切会话/清场）后同标签同时长必须重新判 Metadata
+        var d5 = new TrackChangeDetector();
+        d5.OnMedia(Obs(180_000));
+        d5.Reset();
+        Check("R23 Reset 后同标签同时长 → Metadata（换源不漏判）",
+            d5.OnMedia(Obs(180_000)) == MediaChangeKind.Metadata);
+    }
+
+
+
     /// <summary>写一个两行的合法 LRC（R17 用）。</summary>
     private static void WriteLrcFile(string path, string first = "第一行", string second = "第二行")
         => File.WriteAllText(path, $"[00:00.00]{first}\n[00:01.00]{second}\n", new UTF8Encoding(false));
@@ -2322,6 +2369,8 @@ internal static class Program
         TestThumbnailState();
         Console.WriteLine();
         TestMediaUpdateGate();
+        Console.WriteLine();
+        TestTrackChangeDetector();
         Console.WriteLine();
         TestResourceNotModified();
 

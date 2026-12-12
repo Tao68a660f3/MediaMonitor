@@ -37,7 +37,7 @@ namespace MediaMonitor.Protocol.New.Service
     public sealed class TimelinePump : IDisposable
     {
         /// <summary>进度跳变判定阈值（与 Legacy PackageMaster 保持一致：相邻采样之间的跳变）</summary>
-        public const double SeekThresholdMs = 1500.0;
+        public const double SeekThresholdMs = MediaTiming.SeekThresholdMs;
 
         private readonly SessionManager _session;
         private readonly ITimelineSource _source;
@@ -111,7 +111,7 @@ namespace MediaMonitor.Protocol.New.Service
                     return;
                 }
 
-                _timer ??= new Timer(_ => Tick(), null, 0, 10);   // 10ms 轮询，到点才真发
+                _timer ??= new Timer(_ => Tick(), null, 0, MediaTiming.PollIntervalMs);   // 10ms 轮询，到点才真发
             }
         }
 

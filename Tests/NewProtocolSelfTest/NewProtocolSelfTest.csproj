@@ -50,11 +50,14 @@
     <!-- 配置层（P6）：泛型容错读写 + 新协议配置 + 运行期模式枚举 -->
     <Compile Include="..\..\MediaMonitor_App\Core\PackageConfig.cs" LinkBase="App" />
     <Compile Include="..\..\MediaMonitor_App\Core\ConfigLimits.cs" LinkBase="App" />
+    <Compile Include="..\..\MediaMonitor_App\Core\MediaTiming.cs" LinkBase="App" />
     <Compile Include="..\..\MediaMonitor_App\Core\ProtocolMode.cs" LinkBase="App" />
     <Compile Include="..\..\MediaMonitor_App\Core\NewProtocolConfig.cs" LinkBase="App" />
     <Compile Include="..\..\MediaMonitor_App\Services\ConfigService.cs" LinkBase="App" />
     <!-- SMTC 真源（P6 探针用：探针模式下用真实播放器数据量发包节奏） -->
     <Compile Include="..\..\MediaMonitor_App\Services\SmtcService.cs" LinkBase="App" />
+    <!-- 曲目身份判定（纯逻辑：标签 + 时长 + 一次性加载证据；不依赖 WinRT 类型） -->
+    <Compile Include="..\..\MediaMonitor_App\Services\TrackChangeDetector.cs" LinkBase="App" />
     <Compile Include="..\..\MediaMonitor_App\Protocol\New\Service\SmtcTimelineSource.cs" LinkBase="Service" />
     <!-- 注意：SmtcTimelineSource.cs 不链接（它依赖 WPF 应用里的 SmtcService） -->
   </ItemGroup>

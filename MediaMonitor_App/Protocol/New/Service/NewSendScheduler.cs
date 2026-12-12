@@ -116,7 +116,7 @@ namespace MediaMonitor.Protocol.New.Service
                 {
                     return true;
                 }
-                await Task.Delay(10).ConfigureAwait(false);
+                await Task.Delay(MediaTiming.PollIntervalMs).ConfigureAwait(false);
             }
             return PendingCount == 0;
         }

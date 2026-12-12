@@ -20,6 +20,9 @@ namespace MediaMonitor.Tools
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
 
+        /// <summary>两次按键注入之间的最小间隔(ms)：串口调试软件等可能干扰时序。</summary>
+        private const int KeyInjectGapMs = 20;
+
         private static readonly Lazy<MediaKeyInvoker> _instance = new Lazy<MediaKeyInvoker>(() => new MediaKeyInvoker());
         public static MediaKeyInvoker Instance => _instance.Value;
 
@@ -55,7 +58,7 @@ namespace MediaMonitor.Tools
                     while (_cmdQueue.TryDequeue(out byte cmd))
                     {
                         // 针对串口调试软件可能干扰时序的特性，保留一个小延迟
-                        await Task.Delay(20).ConfigureAwait(false);
+                        await Task.Delay(KeyInjectGapMs).ConfigureAwait(false);
                         await ExecuteCommandAsync(cmd).ConfigureAwait(false);
                     }
 

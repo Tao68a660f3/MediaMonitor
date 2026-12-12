@@ -10,12 +10,15 @@ namespace MediaMonitor
     {
         private DispatcherTimer? _uiTimer;
 
+        /// <summary>UI 刷新周期(ms)：播放信息 / 进度条 / 托盘提示 / 协议状态统一在这一个节拍上刷新。</summary>
+        private const int UiRefreshIntervalMs = 100;
+
         /// <summary>封面变化时是否自动弹窗（默认关闭，使用按钮按需查看）。</summary>
         private static readonly bool ShowArtworkPreviewOnUpdate = false;
 
         private void StartUiTimer()
         {
-            _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
+            _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(UiRefreshIntervalMs) };
             _uiTimer.Tick += UIUpdate_Tick;
             _uiTimer.Start();
         }

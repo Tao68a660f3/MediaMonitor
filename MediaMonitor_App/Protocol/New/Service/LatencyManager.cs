@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using MediaMonitor.Core;
 using MediaMonitor.Protocol.New.Codec;
 
 namespace MediaMonitor.Protocol.New.Service
@@ -73,7 +74,7 @@ namespace MediaMonitor.Protocol.New.Service
             }
 
             SendRequest();
-            _timer ??= new Timer(_ => Tick(), null, 0, 10);
+            _timer ??= new Timer(_ => Tick(), null, 0, MediaTiming.PollIntervalMs);
         }
 
         public void Stop()

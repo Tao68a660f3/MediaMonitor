@@ -30,8 +30,11 @@ namespace MediaMonitor.UI
         private bool _autoSelecting;
         private string? _userSelectedKey;
         private string? _internalSelectedKey;
-        private int _reconcileTicks;
+        private long _lastReconcileAt;
         private int _refreshQueued;
+
+        /// <summary>系统会话对账周期(ms)：按时间计，和 UI 刷新周期解耦。</summary>
+        private const int SessionReconcileIntervalMs = 1000;
         private bool _disposed;
 
         public SessionListController(SmtcService smtc, ComboBox combo, Dispatcher dispatcher)
@@ -43,6 +46,7 @@ namespace MediaMonitor.UI
             // ItemsSource 只绑定一次，之后原地 diff（重建会清空选择 -> SelectSession(null)）
             _combo.ItemsSource = _items;
             _smtc.SessionsListChanged += Refresh;
+            _lastReconcileAt = Environment.TickCount64;   // 首次对账从构造时刻起算 1s
         }
 
         /// <summary>当前模式配置里的“隐藏已关闭会话”。</summary>
@@ -75,16 +79,17 @@ namespace MediaMonitor.UI
             }));
         }
 
-        /// <summary>100ms UI 定时器调用：每 10 次做一次系统会话对账并刷新列表。</summary>
+        /// <summary>UI 定时器调用：按时间（默认 1s）做一次系统会话对账并刷新列表，与 UI 刷新周期解耦。</summary>
         public void OnUiTick()
         {
             if (_disposed)
                 return;
 
-            if (++_reconcileTicks < 10)
+            long now = Environment.TickCount64;
+            if (now - _lastReconcileAt < SessionReconcileIntervalMs)
                 return;
 
-            _reconcileTicks = 0;
+            _lastReconcileAt = now;
             _smtc.ReconcileSessions();
             Refresh();
         }
